@@ -434,6 +434,15 @@ begin
         Result := ResolveBoardLayer(Board, Name);
 end;
 
+// What is drawn on the Keep-Out Layer is a keepout, as Place > Keepout makes
+// it: without IsKeepout it is a plain track there, shows Layer "*" in the
+// Properties panel and is checked for clearance like copper
+procedure LayoutMarkKeepout(Prim: IPCB_Primitive);
+begin
+    if Prim.Layer = String2Layer('Keep Out Layer') then
+        Prim.IsKeepout := True;
+end;
+
 // The problem with one record of a place_copper spec, or '' when it is fine:
 // its net must be on the board and its layers must be signal layers. With
 // NonCopper a track, arc, fill or region may lie on the Keep-Out Layer or an
@@ -587,6 +596,7 @@ begin
         else
             Region.Layer := LayoutLayer(Board, GetFieldFromPipeString(Line, 1));
         Region.Kind := Kind;
+        if Kind = 0 then LayoutMarkKeepout(Region);
         if (Kind = 0) and (GetFieldFromPipeString(Line, 2) <> '') then
             Region.Net := LayoutNet(Board, GetFieldFromPipeString(Line, 2));
         LayoutAdd(Board, Region);
@@ -668,6 +678,7 @@ begin
                     Prim.x2 := Board.XOrigin + StrToInt(GetFieldFromPipeString(Line, 6));
                     Prim.y2 := Board.YOrigin + StrToInt(GetFieldFromPipeString(Line, 7));
                     if GetFieldFromPipeString(Line, 2) <> '' then Prim.Net := LayoutNet(Board, GetFieldFromPipeString(Line, 2));
+                    LayoutMarkKeepout(Prim);
                     LayoutAdd(Board, Prim);
                     nT := nT + 1;
                 end
@@ -682,6 +693,7 @@ begin
                     Prim.StartAngle := StrToInt(GetFieldFromPipeString(Line, 7)) / 1000;
                     Prim.EndAngle := StrToInt(GetFieldFromPipeString(Line, 8)) / 1000;
                     if GetFieldFromPipeString(Line, 2) <> '' then Prim.Net := LayoutNet(Board, GetFieldFromPipeString(Line, 2));
+                    LayoutMarkKeepout(Prim);
                     LayoutAdd(Board, Prim);
                     nA := nA + 1;
                 end
@@ -718,6 +730,7 @@ begin
                     Prim.Y2Location := Board.YOrigin + StrToInt(GetFieldFromPipeString(Line, 6));
                     Prim.Rotation := StrToInt(GetFieldFromPipeString(Line, 7)) / 1000;
                     if GetFieldFromPipeString(Line, 2) <> '' then Prim.Net := LayoutNet(Board, GetFieldFromPipeString(Line, 2));
+                    LayoutMarkKeepout(Prim);
                     LayoutAdd(Board, Prim);
                     nF := nF + 1;
                 end

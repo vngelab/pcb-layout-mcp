@@ -5422,6 +5422,15 @@ begin
                         if (NewLayer <> eNoLayer) and ((Kind = 'track') or (Kind = 'arc') or (Kind = 'fill') or (Kind = 'region')) then
                         begin
                             Prim.Layer := NewLayer;
+                            // On the Keep-Out Layer it is a keepout, as Place > Keepout
+                            // makes it; on a mechanical layer it is a plain drawing
+                            if NonCopper then
+                            begin
+                                if NewLayer = String2Layer('Keep Out Layer') then
+                                    Prim.IsKeepout := True
+                                else if (NewLayer < eTopLayer) or (NewLayer > eBottomLayer) then
+                                    Prim.IsKeepout := False;
+                            end;
                             Did := True;
                         end;
                         // IPCB_Primitive.MoveByXY, as text and components move
