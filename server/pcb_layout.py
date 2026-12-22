@@ -291,6 +291,22 @@ def encode_copper(layout, transform=None, nets=None):
     return lines
 
 
+def describe_copper(lines):
+    """place_copper's spec lines (encode_copper) read back as a layout dict
+    in mils: the copper exactly as Altium would be given it, after transform
+    and net renaming, region and cutout arcs as their straight pieces."""
+    flags = (6, 7, 9, 15, 16, 17)
+    read = []
+    for line in lines:
+        f = line.split("|")
+        if f[0] == "G":
+            # encode_copper writes the pour's switches as 1/0, get_layout as True/False
+            f = [("True" if v == "1" else "False") if i in flags else v for i, v in enumerate(f)]
+        read.append("|".join(f))
+    layout = parse_layout("\n".join(read))
+    return {k: layout[k] for k in ("tracks", "arcs", "vias", "fills", "regions", "cutouts", "pours")}
+
+
 def parse_unrouted(text):
     """The bridge's get_unrouted_connections lines: (pads, connections, board)."""
     pads, conns, board = [], [], ""

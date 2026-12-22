@@ -3407,11 +3407,14 @@ async def _refuse_if_moved(expected: list, tolerance: float, board_path: str = "
     if error:
         return json.dumps({"success": False, "error": f"Nothing was moved: {error}"})
     mismatches = _placement_mismatches(expected, current, tolerance)
-    if not mismatches:
-        return None
+    return _mismatch_refusal(mismatches, tolerance) if mismatches else None
+
+
+def _mismatch_refusal(mismatches: list, tolerance: float, **extra) -> str:
+    """The reply refusing a move because of mismatches (_placement_mismatches)."""
     logger.info(f"Move refused: {len(mismatches)} component(s) not where expected")
     return json.dumps({
-        "success": False,
+        "success": False, **extra,
         "error": (f"Nothing was moved: {len(mismatches)} component(s) are not where expected. The board "
                   f"has changed since it was read (it may have been edited by hand). Read the components "
                   f"again (get_layout) and decide again."),
@@ -3551,9 +3554,39 @@ async def move_components(ctx: Context, cmp_designators: list, x_offset: float, 
     logger.info(f"Components moved successfully")
     return json.dumps({"success": True, "result": result}, indent=2)
 
+async def _placement_plan(planned: list, expected: list, tolerance: float, board_path: str = "") -> str:
+    """place_components' dry run: where each component is and where the
+    placement would put it, nothing sent that changes the board. planned is
+    [(designator, x, y, rotation, layer, locked, texts given)] as checked by
+    place_components; a rotation below 0 or no layer keeps the current one,
+    as in the bridge script."""
+    current, error = await _component_positions([p[0] for p in planned], board_path)
+    if error:
+        return json.dumps({"success": False, "dry_run": True, "error": error})
+    mismatches = _placement_mismatches(expected, current, tolerance)
+    if mismatches:
+        return _mismatch_refusal(mismatches, tolerance, dry_run=True)
+    moves, missing = [], []
+    for designator, x, y, rotation, layer, locked, texts in planned:
+        now = current.get(designator.upper())
+        if now is None:
+            missing.append(designator)
+            continue
+        to = {"x": x, "y": y, "rotation": rotation if rotation >= 0 else now["rotation"],
+              "layer": layer or now["layer"]}
+        if locked is not None:
+            to["locked"] = locked
+        move = {"designator": designator, "from": now, "to": to}
+        if texts:
+            move["texts_placed"] = texts
+        moves.append(move)
+    return json.dumps({"success": True, "dry_run": True, "would_place": len(moves), "moves": moves,
+                       "missing_designators": missing}, indent=2)
+
+
 @_tool()
 async def place_components(ctx: Context, placements: list, board_path: str = "",
-                           expect_tolerance: float = EXPECT_TOLERANCE_MILS) -> str:
+                           expect_tolerance: float = EXPECT_TOLERANCE_MILS, dry_run: bool = False) -> str:
     """
     Place multiple components at absolute positions in a single Altium transaction.
 
@@ -3597,6 +3630,10 @@ async def place_components(ctx: Context, placements: list, board_path: str = "",
             than one board is open, so the parts move on the right one.
         expect_tolerance (float): How far, in mils, a component may be from
             its expect_x/expect_y (default 0.5).
+        dry_run (bool): Move nothing: read where each component is now and
+            return, per component, from (x, y, rotation, layer) and to (as
+            the placement would leave it), plus missing_designators. The
+            expect_* checks run as in a real call.
 
     Example:
         placements=[{"designator": "R1", "x": 1000, "y": 2000, "rotation": 90},
@@ -3617,6 +3654,7 @@ async def place_components(ctx: Context, placements: list, board_path: str = "",
     entries = []
     errors = []
     expected = []
+    planned = []
     try:
         tolerance = _expect_tolerance(expect_tolerance)
     except ValueError as e:
@@ -3668,11 +3706,15 @@ async def place_components(ctx: Context, placements: list, board_path: str = "",
         if want:
             expected.append((designator, want))
         entries.append(entry)
+        planned.append((designator, float(x), float(y), float(rotation), layer, locked,
+                        [k for k in ("designator_text", "comment_text") if placement.get(k) is not None]))
 
     if errors:
         return json.dumps({"success": False, "error": "; ".join(errors)})
     if not entries:
         return json.dumps({"success": False, "error": "No placements provided"})
+    if dry_run:
+        return await _placement_plan(planned, expected, tolerance, board_path)
     refusal = await _refuse_if_moved(expected, tolerance, board_path)
     if refusal:
         return refusal
@@ -5747,7 +5789,7 @@ async def get_layout(ctx: Context, designators: list = None, area: list = None, 
 async def place_copper(ctx: Context, tracks: list = None, arcs: list = None, vias: list = None, fills: list = None,
                        regions: list = None, cutouts: list = None, pours: list = None, layout: dict = None,
                        transform: dict = None,
-                       rename_nets: dict = None, board_path: str = "") -> str:
+                       rename_nets: dict = None, board_path: str = "", dry_run: bool = False) -> str:
     """
     Add copper to a PCB in one undo step: tracks and arcs at any angle, vias,
     fills, copper regions and polygon pours (arc edges, island and neck
@@ -5793,6 +5835,14 @@ async def place_copper(ctx: Context, tracks: list = None, arcs: list = None, via
         rename_nets (dict): {old net: new net}, e.g. to repeat a channel.
         board_path (str): Full path of the .PcbDoc; empty for the focused
             board, or the one the PCB tools last used.
+        dry_run (bool): Add nothing and do not go to Altium: check the
+            entries as a real call does before it reaches Altium (fields,
+            numbers, design space, transform) and return the copper that
+            would be added, after transform and rename_nets, in this tool's
+            form, with counts. Whether each net is on the board and each
+            layer is a signal layer of it is checked by Altium, so only by a
+            real call (which then adds nothing when one is not); what a pour
+            pours is known only after it is poured.
 
     Returns:
         JSON: counts added (tracks, arcs, vias, fills, regions, cutouts) and each pour
@@ -5817,6 +5867,12 @@ async def place_copper(ctx: Context, tracks: list = None, arcs: list = None, via
         return json.dumps({"success": False, "error": f"Nothing was added: {what}"})
     if not lines:
         return json.dumps({"success": False, "error": "Nothing to add"})
+    if dry_run:
+        copper = pcb_layout.describe_copper(lines)
+        return json.dumps({"success": True, "dry_run": True, "counts": {k: len(v) for k, v in copper.items()},
+                           "would_add": copper,
+                           "not_checked": ("nets and layers against the board: Altium checks them when the "
+                                           "copper is added, and adds nothing if one is wrong")}, indent=1)
     fd, spec = tempfile.mkstemp(prefix="copper_spec_", suffix=".txt", dir=EXCHANGE_DIR)
     os.close(fd)
     try:
