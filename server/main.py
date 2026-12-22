@@ -3299,23 +3299,163 @@ async def create_net_class(ctx: Context, class_name: str, net_names: list) -> st
     
     logger.info(f"Net class '{class_name}' created/modified successfully")
     return json.dumps(result, indent=2)
-    
+
+
+# The expect_* checks of the placement tools. The board may be edited by hand
+# while the tools work on it: a part read at one place may since have been
+# moved. A move given with the place the caller believes the part is at is
+# refused, as a whole, when the part is not there any more, instead of putting
+# it back by stale coordinates.
+EXPECT_TOLERANCE_MILS = 0.5
+# get_layout gives rotations to 0.001 degree
+EXPECT_ROTATION_TOLERANCE = 0.01
+
+
+def _expectation(x, y, rotation, layer, what: str) -> Optional[dict]:
+    """The expected placement {x, y, rotation, layer} (only the fields given)
+    of one component, or None when nothing is expected. Raises ValueError."""
+    if x is None and y is None and rotation is None and layer in (None, ""):
+        return None
+    if (x is None) != (y is None):
+        raise ValueError(f"{what}: give expect_x and expect_y together")
+    expected = {}
+    try:
+        if x is not None:
+            expected["x"], expected["y"] = float(x), float(y)
+        if rotation is not None:
+            expected["rotation"] = float(rotation)
+    except (TypeError, ValueError):
+        raise ValueError(f"{what}: expect_x, expect_y and expect_rotation must be numbers")
+    if not all(math.isfinite(v) for v in expected.values()):
+        raise ValueError(f"{what}: expect_x, expect_y and expect_rotation must be numbers")
+    if layer not in (None, ""):
+        side = str(layer).strip().lower()
+        if side not in ("top", "bottom"):
+            raise ValueError(f"{what}: expect_layer must be 'top' or 'bottom'")
+        expected["layer"] = side
+    return expected
+
+
+def _expect_tolerance(value) -> float:
+    """expect_tolerance as a number of mils, or ValueError."""
+    try:
+        tolerance = float(value)
+    except (TypeError, ValueError):
+        raise ValueError("expect_tolerance must be a number of mils")
+    if not math.isfinite(tolerance) or tolerance < 0:
+        raise ValueError("expect_tolerance must be a number of mils, 0 or more")
+    return tolerance
+
+
+async def _component_positions(designators: list, board_path: str = "") -> Tuple[Optional[dict], str]:
+    """Where the components are now, read as get_layout reads them:
+    ({DESIGNATOR: {x, y, rotation, layer}}, "") in mils from the board origin,
+    degrees and top/bottom, designators upper-cased; or (None, error).
+
+    Only the components are wanted, so the area is a point at the board
+    origin: no copper of theirs is read along with them."""
+    names, err = _names(designators, "designators")
+    if err:
+        return None, err
+    params = {"layout_designators": ";".join(names), "layout_margin": 0, "layout_touching": False,
+              "layout_local_nets": False, "layout_pads": False, "layout_area": "0|0|1|1"}
+    if board_path:
+        params["board_path"] = long_path(board_path)
+    response = await altium_bridge.execute_command("get_layout", params)
+    if not response.get("success", False):
+        return None, f"could not read where the components are: {response.get('error', 'unknown error')}"
+    text = response.get("result", "")
+    if not isinstance(text, str) or text.startswith("ERROR"):
+        return None, f"could not read where the components are: {str(text)[:500]}"
+    return {c["designator"].upper(): {k: c[k] for k in ("x", "y", "rotation", "layer")}
+            for c in pcb_layout.parse_layout(text)["components"]}, ""
+
+
+def _placement_mismatches(expected: list, current: dict, tolerance: float) -> list:
+    """The components of expected [(designator, {x, y, rotation, layer})] that
+    are not where expected on the board (current, see _component_positions)."""
+    mismatches = []
+    for designator, want in expected:
+        now = current.get(designator.upper())
+        if now is None:
+            mismatches.append({"designator": designator, "expected": want, "on_board": None,
+                               "problem": "not on the board"})
+            continue
+        problems = []
+        if "x" in want:
+            off = math.hypot(now["x"] - want["x"], now["y"] - want["y"])
+            if off > tolerance:
+                problems.append(f"{round(off, 4)} mil away")
+        if "rotation" in want:
+            turned = abs((now["rotation"] - want["rotation"] + 180) % 360 - 180)
+            if turned > EXPECT_ROTATION_TOLERANCE:
+                problems.append(f"rotated {now['rotation']} degrees, not {want['rotation']}")
+        if "layer" in want and now["layer"] != want["layer"]:
+            problems.append(f"on the {now['layer']} side, not the {want['layer']}")
+        if problems:
+            mismatches.append({"designator": designator, "expected": want, "on_board": now,
+                               "problem": "; ".join(problems)})
+    return mismatches
+
+
+async def _refuse_if_moved(expected: list, tolerance: float, board_path: str = "") -> Optional[str]:
+    """None when every component of expected [(designator, expectation)] is
+    where expected (or nothing is expected); else the refusal, as the reply."""
+    if not expected:
+        return None
+    current, error = await _component_positions([d for d, _ in expected], board_path)
+    if error:
+        return json.dumps({"success": False, "error": f"Nothing was moved: {error}"})
+    mismatches = _placement_mismatches(expected, current, tolerance)
+    if not mismatches:
+        return None
+    logger.info(f"Move refused: {len(mismatches)} component(s) not where expected")
+    return json.dumps({
+        "success": False,
+        "error": (f"Nothing was moved: {len(mismatches)} component(s) are not where expected. The board "
+                  f"has changed since it was read (it may have been edited by hand). Read the components "
+                  f"again (get_layout) and decide again."),
+        "expect_tolerance": tolerance, "mismatches": mismatches}, indent=2)
+
+
 @_tool()
-async def set_component_position(ctx: Context, cmp_designator: str, x: float, y: float, rotation: float = -1) -> str:
+async def set_component_position(ctx: Context, cmp_designator: str, x: float, y: float, rotation: float = -1,
+                                 expect_x: Optional[float] = None, expect_y: Optional[float] = None,
+                                 expect_rotation: Optional[float] = None, expect_layer: str = "",
+                                 expect_tolerance: float = EXPECT_TOLERANCE_MILS) -> str:
     """
     Set a component's absolute position in the PCB layout
-    
+
     Args:
         cmp_designator (str): Designator of the component to position (e.g., "R1", "C5", "U3")
         x (float): Absolute X position in mils
         y (float): Absolute Y position in mils
         rotation (float): Rotation angle in degrees (0-360), use -1 to keep current rotation
-    
+        expect_x, expect_y (float): Where you believe the component is now,
+            in mils from the board origin as get_layout reports it. Given,
+            the component is read first and nothing moves when it is more
+            than expect_tolerance away: someone may have moved it by hand
+            since you read it, and a move by stale coordinates would undo
+            that. The reply then lists where it is.
+        expect_rotation (float): The rotation you believe it has, degrees.
+        expect_layer (str): The side you believe it is on, "top" or "bottom".
+        expect_tolerance (float): How far, in mils, the component may be from
+            expect_x/expect_y (default 0.5).
+
     Returns:
         str: JSON object with the result of the position operation
     """
     logger.info(f"Setting component {cmp_designator} position to X:{x}, Y:{y}, Rotation:{rotation}")
-    
+
+    try:
+        expected = _expectation(expect_x, expect_y, expect_rotation, expect_layer, cmp_designator)
+        tolerance = _expect_tolerance(expect_tolerance)
+    except ValueError as e:
+        return json.dumps({"success": False, "error": str(e)})
+    refusal = await _refuse_if_moved([(cmp_designator, expected)] if expected else [], tolerance)
+    if refusal:
+        return refusal
+
     response = await altium_bridge.execute_command(
         "set_component_position",
         {
@@ -3336,24 +3476,58 @@ async def set_component_position(ctx: Context, cmp_designator: str, x: float, y:
     return json.dumps({"success": True, "result": result}, indent=2)
 
 @_tool()
-async def move_components(ctx: Context, cmp_designators: list, x_offset: float, y_offset: float, rotation: float = 0) -> str:
+async def move_components(ctx: Context, cmp_designators: list, x_offset: float, y_offset: float, rotation: float = 0,
+                          expect_positions: dict = None, expect_tolerance: float = EXPECT_TOLERANCE_MILS) -> str:
     """
     Move components by RELATIVE offset from their current position (not absolute positioning)
-    
+
     IMPORTANT: This moves components BY the offset amount, not TO a position.
     For absolute positioning, use set_component_position instead.
-    
+
     Args:
         cmp_designators (list): List of designators of the components to move (e.g., ["R1", "C5", "U3"])
         x_offset (float): X offset distance in mils (positive = right, negative = left)
         y_offset (float): Y offset distance in mils (positive = up, negative = down)
         rotation (float): New absolute rotation angle in degrees (0-360), if 0 the rotation is not changed
-    
+        expect_positions (dict): Where you believe the components are now,
+            {designator: {"x", "y", "rotation", "layer"}} (or [x, y]), in mils
+            from the board origin as get_layout reports them; each field is
+            optional, x and y go together. Given, they are read first and
+            none moves when one is not there (more than expect_tolerance
+            away, or turned or on the other side): someone may have moved it
+            by hand since you read it. The reply then lists where they are.
+        expect_tolerance (float): How far, in mils, a component may be from
+            its expected x/y (default 0.5).
+
     Returns:
         str: JSON object with the result of the move operation
     """
     logger.info(f"Moving components: {cmp_designators} by X:{x_offset}, Y:{y_offset}, Rotation:{rotation}")
-    
+
+    expected = []
+    try:
+        tolerance = _expect_tolerance(expect_tolerance)
+        if expect_positions is not None:
+            if not isinstance(expect_positions, dict):
+                raise ValueError("expect_positions must be an object {designator: {x, y, rotation, layer}}")
+            moved = {str(d).strip().upper() for d in cmp_designators or []}
+            for designator, want in expect_positions.items():
+                if str(designator).strip().upper() not in moved:
+                    raise ValueError(f"expect_positions names {designator}, which is not in cmp_designators")
+                if isinstance(want, (list, tuple)) and len(want) == 2:
+                    want = {"x": want[0], "y": want[1]}
+                if not isinstance(want, dict):
+                    raise ValueError(f"expect_positions[{designator}] must be {{x, y, rotation, layer}} or [x, y]")
+                exp = _expectation(want.get("x"), want.get("y"), want.get("rotation"), want.get("layer"),
+                                   f"expect_positions[{designator}]")
+                if exp:
+                    expected.append((str(designator).strip(), exp))
+    except ValueError as e:
+        return json.dumps({"success": False, "error": str(e)})
+    refusal = await _refuse_if_moved(expected, tolerance)
+    if refusal:
+        return refusal
+
     # Execute the command in Altium to move components
     response = await altium_bridge.execute_command(
         "move_components",
@@ -3378,7 +3552,8 @@ async def move_components(ctx: Context, cmp_designators: list, x_offset: float, 
     return json.dumps({"success": True, "result": result}, indent=2)
 
 @_tool()
-async def place_components(ctx: Context, placements: list, board_path: str = "") -> str:
+async def place_components(ctx: Context, placements: list, board_path: str = "",
+                           expect_tolerance: float = EXPECT_TOLERANCE_MILS) -> str:
     """
     Place multiple components at absolute positions in a single Altium transaction.
 
@@ -3407,13 +3582,28 @@ async def place_components(ctx: Context, placements: list, board_path: str = "")
               autoposition ("manual" by default, or top_left ... bottom_right
               as get_layout reports it)} after the move. Omit to let it move
               with the part. (set_designator_positions places by centre.)
+            - expect_x, expect_y (float, optional): where you believe the
+              component is now, in mils as get_layout reports it; give both.
+              expect_rotation (degrees) and expect_layer ("top"/"bottom")
+              likewise. When any placement has them, those components are
+              read first, and if one is not where expected (more than
+              expect_tolerance away, turned, or on the other side) nothing
+              of the batch moves: someone may have moved it by hand since
+              you read it, and placing by stale coordinates would undo that.
+              The reply then lists, for each, what was expected and where it
+              is on the board. Read again and decide again.
         board_path (str): Full path of the .PcbDoc; empty for the focused
             board, or the one the PCB tools last used. Give it whenever more
             than one board is open, so the parts move on the right one.
+        expect_tolerance (float): How far, in mils, a component may be from
+            its expect_x/expect_y (default 0.5).
 
     Example:
         placements=[{"designator": "R1", "x": 1000, "y": 2000, "rotation": 90},
                     {"designator": "C5", "x": 1050, "y": 2000, "layer": "bottom"}]
+        Only if R1 is still where it was read:
+        placements=[{"designator": "R1", "x": 1000, "y": 2000,
+                     "expect_x": 900, "expect_y": 2000}]
 
     Returns:
         str: JSON object with placed_count, missing_designators, and the final
@@ -3426,6 +3616,11 @@ async def place_components(ctx: Context, placements: list, board_path: str = "")
     # request line by line, so nested JSON objects are not safe to send
     entries = []
     errors = []
+    expected = []
+    try:
+        tolerance = _expect_tolerance(expect_tolerance)
+    except ValueError as e:
+        errors.append(str(e))
     for idx, placement in enumerate(placements):
         if not isinstance(placement, dict):
             errors.append(f"placements[{idx}] must be an object")
@@ -3464,12 +3659,23 @@ async def place_components(ctx: Context, placements: list, board_path: str = "")
         except (TypeError, ValueError):
             errors.append(f"placements[{idx}] x, y, and rotation must be numbers")
             continue
+        try:
+            want = _expectation(placement.get("expect_x"), placement.get("expect_y"),
+                                placement.get("expect_rotation"), placement.get("expect_layer"), f"placements[{idx}]")
+        except ValueError as e:
+            errors.append(str(e))
+            continue
+        if want:
+            expected.append((designator, want))
         entries.append(entry)
 
     if errors:
         return json.dumps({"success": False, "error": "; ".join(errors)})
     if not entries:
         return json.dumps({"success": False, "error": "No placements provided"})
+    refusal = await _refuse_if_moved(expected, tolerance, board_path)
+    if refusal:
+        return refusal
 
     params = {"placements": entries}
     if board_path:
