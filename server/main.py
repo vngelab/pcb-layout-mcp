@@ -216,7 +216,7 @@ def _lift_failed_result(response: Dict[str, Any]) -> Dict[str, Any]:
 
 
 # Initialize FastMCP server
-mcp = FastMCP("AltiumMCP", instructions="Altium integration through the Model Context Protocol")
+mcp = FastMCP("pcb-layout-mcp", instructions="Altium integration through the Model Context Protocol")
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True)
 

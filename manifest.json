@@ -1,10 +1,10 @@
 {
   "manifest_version": "0.3",
-  "name": "altium-mcp",
-  "version": "0.8.1",
-  "description": "Altium Designer integration server providing PCB and schematic design automation tools through MCP",
+  "name": "pcb-layout-mcp",
+  "version": "0.1.0",
+  "description": "Independent MCP server for Altium Designer: PCB placement, routing, copper, rule checks and schematic tools",
   "author": {
-    "name": "Stephen Thompson"
+    "name": "vngelab"
   },
   "server": {
     "type": "python",
