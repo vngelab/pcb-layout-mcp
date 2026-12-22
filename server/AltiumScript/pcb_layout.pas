@@ -501,6 +501,10 @@ begin
     Poly.PointCount := n;
     for i := 0 to n - 1 do
         Poly.Segments[i] := LayoutSegment(Board, Spec[Start + 1 + i]);
+    // Altium keeps PointCount + 1 records: the last one repeats the first.
+    // Left unwritten it can stay at 0,0 and the outline runs to the origin
+    if n > 0 then
+        Poly.Segments[n] := LayoutSegment(Board, Spec[Start + 1]);
     if GetFieldFromPipeString(Line, 2) <> '' then
         Poly.Net := LayoutNet(Board, GetFieldFromPipeString(Line, 2));
     Poly.PourOver := StrToInt(GetFieldFromPipeString(Line, 5));

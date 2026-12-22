@@ -6368,6 +6368,14 @@ begin
                 Poly.Segments[n] := Seg;
                 n := n + 1;
             end;
+        // Altium keeps PointCount + 1 records: the last one repeats the first.
+        // Left unwritten it can stay at 0,0 and the outline runs to the origin
+        if n > 0 then
+        begin
+            Seg.vx := Poly.Segments[0].vx;
+            Seg.vy := Poly.Segments[0].vy;
+            Poly.Segments[n] := Seg;
+        end;
         if Net <> nil then Poly.Net := Net;
         if PourOverSameNet then
             Poly.PourOver := ePolygonPourOver_SameNet
