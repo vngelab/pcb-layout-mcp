@@ -4615,6 +4615,11 @@ async def which_rule(ctx: Context, object_a: str, object_b: str = "", rule_kind:
     X or Y, so narrow one down by position with area_a / area_b, e.g.
     object_a="IsVia And InNet('GND')", area_a=[1245, 795, 1255, 805].
 
+    For a pair, one side may match several objects when the other matches
+    one: the nearest of them is taken, and the reply says so. This is how
+    to ask about a via or a pad against a copper pour, which is several
+    regions: object_b="IsRegion And InNet('GND') And OnLayer('Mid Layer 1')".
+
     Args:
         object_a (str): Query expression for the object.
         object_b (str): Query expression for the other object of a pair
@@ -4657,7 +4662,7 @@ async def which_rule(ctx: Context, object_a: str, object_b: str = "", rule_kind:
         "rule_kind": kind, "board_path": long_path(board_path)})
     if result is None:
         return json.dumps({"success": False, "error": error})
-    note = pcb_query.rule_note(kind, result)
+    note = " ".join(n for n in (pcb_query.nearest_note(result), pcb_query.rule_note(kind, result)) if n)
     if note:
         result["note"] = note
     return json.dumps(result, indent=2, ensure_ascii=False)

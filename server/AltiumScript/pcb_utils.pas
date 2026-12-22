@@ -6035,10 +6035,34 @@ begin
               (Kind = eRule_SilkToSolderMaskClearance) or (Kind = eRule_ComponentClearance);
 end;
 
+// which_rule: of the objects in Many keep the one nearest to One, edge to
+// edge. A copper pour answers one expression with several regions, and the
+// one the DRC tests against One is the nearest.
+procedure QueryKeepNearest(Board: IPCB_Board; Many: TInterfaceList; One: IPCB_Primitive);
+var
+    i, Best  : Integer;
+    D, BestD : Integer;
+begin
+    Best := 0;
+    BestD := Board.PrimPrimDistance(One, Many.Items[0]);
+    for i := 1 to Many.Count - 1 do
+    begin
+        D := Board.PrimPrimDistance(One, Many.Items[i]);
+        if D < BestD then
+        begin
+            BestD := D;
+            Best := i;
+        end;
+    end;
+    for i := Many.Count - 1 downto 0 do
+        if i <> Best then Many.Delete(i);
+end;
+
 // which_rule: the rule of RuleName that applies to the one object ExprA
 // matches, or between it and the one ExprB matches with the distance between
 // them, and whether they pass it. ExprB is empty for a one-object kind.
-// AreaA and AreaB keep the objects touching them.
+// AreaA and AreaB keep the objects touching them. When one side of a pair
+// matches one object and the other up to 200, the nearest of those is taken.
 function WhichRule(ExprAMM, ExprAMil, ExprBMM, ExprBMil, RuleName, AreaA, AreaB: String): String;
 var
     Board     : IPCB_Board;
@@ -6046,6 +6070,7 @@ var
     Rule      : IPCB_Rule;
     Violation : IPCB_Violation;
     Kind      : Integer;
+    NearestOfA, NearestOfB : Integer;
     Unary     : Boolean;
     Units, Err : String;
     Props     : TStringList;
@@ -6097,13 +6122,28 @@ begin
             Result := 'ERROR: The expression must match exactly one object; object_a matched ' + IntToStr(A.Count);
             Exit;
         end;
+        NearestOfA := 0;
+        NearestOfB := 0;
+        if (not Unary) and (A.Count = 1) and (B.Count > 1) and (B.Count <= 200) then
+        begin
+            NearestOfB := B.Count;
+            QueryKeepNearest(Board, B, A.Items[0]);
+        end
+        else if (not Unary) and (B.Count = 1) and (A.Count > 1) and (A.Count <= 200) then
+        begin
+            NearestOfA := A.Count;
+            QueryKeepNearest(Board, A, B.Items[0]);
+        end;
         if (not Unary) and ((A.Count <> 1) or (B.Count <> 1)) then
         begin
             Result := 'ERROR: Each expression must match exactly one object; object_a matched ' +
-                      IntToStr(A.Count) + ' and object_b ' + IntToStr(B.Count);
+                      IntToStr(A.Count) + ' and object_b ' + IntToStr(B.Count) +
+                      '. Narrow one of them to one object: of up to 200 on the other side the nearest is taken';
             Exit;
         end;
         AddJSONBoolean(Props, 'success', True);
+        if NearestOfA > 0 then AddJSONInteger(Props, 'object_a_nearest_of', NearestOfA);
+        if NearestOfB > 0 then AddJSONInteger(Props, 'object_b_nearest_of', NearestOfB);
         Props.Add('"object_a": ' + QueryObjectJSON(Board, A.Items[0]));
         if Unary then
             Rule := Board.FindDominantRuleForObject(A.Items[0], Kind)

@@ -113,6 +113,18 @@ def rule_note(kind: str, result: dict) -> str:
     return f"No {kind} rule applies to " + ("this object." if kind in UNARY_RULE_KINDS else "this pair.")
 
 
+def nearest_note(result: dict) -> str:
+    """A note for which_rule's reply when an expression matched several
+    objects and the nearest to the other object was taken."""
+    for side, other in (("object_a", "object_b"), ("object_b", "object_a")):
+        count = result.get(side + "_nearest_of")
+        if count:
+            return (f"{side} matched {count} objects (a copper pour is several regions); the one "
+                    f"nearest to {other} was taken, as the DRC tests it. For another one narrow "
+                    f"the expression or the area.")
+    return ""
+
+
 # A function call's argument list (not And/Or/Not before a bracket)
 _CALL_ARGUMENTS = re.compile(r"(?<=\w)(?<!\band)(?<!\bnot)(?<!\bor)\s*\([^()']*\)", re.I)
 

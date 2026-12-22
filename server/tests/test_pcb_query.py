@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 import pcb_query  # noqa: E402
 from pcb_query import (area_text, bare_numbers, check, check_limit, check_rule_kind,  # noqa: E402
-                       layer_arguments, rule_note, with_units)
+                       layer_arguments, nearest_note, rule_note, with_units)
 
 
 class UnitsTest(unittest.TestCase):
@@ -133,6 +133,13 @@ class RuleKindTest(unittest.TestCase):
         self.assertEqual(rule_note("clearance", other), "No clearance rule applies to this pair.")
         self.assertEqual(rule_note("width", {"rule": "", "object_a": {"net": "GND"}}),
                          "No width rule applies to this object.")
+
+    def test_nearest_note(self):
+        self.assertEqual(nearest_note({"rule": "Clearance"}), "")
+        note = nearest_note({"object_b_nearest_of": 2})
+        self.assertIn("object_b matched 2 objects", note)
+        self.assertIn("nearest to object_a", note)
+        self.assertIn("object_a matched 4", nearest_note({"object_a_nearest_of": 4}))
 
 
 class FakeUser32:
