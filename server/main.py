@@ -4410,7 +4410,7 @@ async def _run_query(command: str, params: dict) -> Tuple[Optional[dict], str]:
 
 @_tool(read_only=True)
 async def query_objects(ctx: Context, expression: str, area: list = None, unit: str = "mil", limit: int = 200,
-                        board_path: str = "") -> str:
+                        board_path: str = "", out_file: str = "") -> str:
     """
     Find PCB objects with Altium's own query language, as the PCB Filter
     panel and rule scopes use it.
@@ -4465,6 +4465,9 @@ async def query_objects(ctx: Context, expression: str, area: list = None, unit: 
             (0 lists none); matched counts all.
         board_path (str): Full path of the .PcbDoc; empty for the focused
             board, or the one the PCB tools last used.
+        out_file (str): Write the whole result to this JSON file and return
+            only a summary (matched, by_kind, how many objects were listed,
+            and the notes); for queries that list many objects.
 
     Returns:
         str: JSON with matched, by_kind counts, and the objects: kind, name
@@ -4498,6 +4501,10 @@ async def query_objects(ctx: Context, expression: str, area: list = None, unit: 
         result["note"] = ("Nothing matched. A comparison Altium cannot make also matches nothing: text is "
                           "quoted (Name = '1', not Name = 1) and each comparison goes in brackets "
                           "(IsComponent And (Footprint = 'X')).")
+    if out_file:
+        summary = {k: v for k, v in result.items() if k != "success" and not isinstance(v, list)}
+        summary["listed"] = len(result.get("objects") or [])
+        return _write_out_file(out_file, result, summary)
     return json.dumps(result, indent=2, ensure_ascii=False)
 
 @_tool(read_only=True)
@@ -5611,6 +5618,26 @@ def _names(values, what):
     return [v.strip() for v in values], ""
 
 
+def _write_out_file(out_file: str, data, summary: dict) -> str:
+    """A tool's out_file: write the full result there as JSON and reply with
+    success, the file's path and the short summary instead of the result."""
+    path = Path(out_file)
+    try:
+        path.write_text(json.dumps(data, indent=1), encoding="utf-8")
+    except OSError as e:
+        return json.dumps({"success": False, "error": f"Could not write {out_file}: {e}"})
+    return json.dumps({"success": True, "out_file": str(path), **summary}, indent=2)
+
+
+def _count_by(items: list, key: str) -> dict:
+    """How many of items (dicts) have each value of key."""
+    counts: Dict[str, int] = {}
+    for item in items:
+        value = str(item.get(key, "")) if isinstance(item, dict) else ""
+        counts[value] = counts.get(value, 0) + 1
+    return counts
+
+
 @_tool(read_only=True)
 async def get_layout(ctx: Context, designators: list = None, area: list = None, margin_mils: float = 40,
                      include_touching: bool = False, include_local_nets: bool = True, include_pads: bool = False,
@@ -5710,13 +5737,9 @@ async def get_layout(ctx: Context, designators: list = None, area: list = None, 
         layout["counts"].pop("pads")
     layout["success"] = True
     if out_file:
-        path = Path(out_file)
-        try:
-            path.write_text(json.dumps(layout, indent=1), encoding="utf-8")
-        except OSError as e:
-            return json.dumps({"success": False, "error": f"Could not write {out_file}: {e}"})
-        return json.dumps({"success": True, "out_file": str(path), "area": layout["area"], "counts": layout["counts"],
-                           "missing_designators": layout["missing_designators"], "board": layout["board"]}, indent=2)
+        return _write_out_file(out_file, layout, {"area": layout["area"], "counts": layout["counts"],
+                                                  "missing_designators": layout["missing_designators"],
+                                                  "board": layout["board"]})
     return json.dumps(layout, indent=1)
 
 
@@ -6377,7 +6400,7 @@ def _grab_window_image(hwnd, width: int, height: int) -> Image.Image:
 @_tool(read_only=True)
 async def objects_in_area(ctx: Context, bbox: list, layers: list = None, kinds: list = None, nets: list = None,
                           unit: str = "mil", limit: int = 500, include_hidden: bool = False,
-                          board_path: str = "") -> str:
+                          board_path: str = "", out_file: str = "") -> str:
     """
     List the board objects in a box: tracks, arcs, vias, pads, fills,
     regions, polygons, texts and components, with their layer, net, owner and
@@ -6410,6 +6433,9 @@ async def objects_in_area(ctx: Context, bbox: list, layers: list = None, kinds: 
         include_hidden (bool): Also list component designators and comments
             that are switched off (hidden: true). Default False.
         board_path (str): Full path of the .PcbDoc; default the focused board.
+        out_file (str): Write the whole result to this JSON file and return
+            only a summary (total, returned, truncated, how many objects of
+            each kind); for crowded boxes.
 
     Returns:
         str: JSON with total, returned, truncated and objects [{kind, layer,
@@ -6434,7 +6460,12 @@ async def objects_in_area(ctx: Context, bbox: list, layers: list = None, kinds: 
         "include_hidden": "true" if include_hidden else "false", "board_path": long_path(board_path)})
     if error:
         return json.dumps({"success": False, "error": error})
-    return json.dumps(geo.area_reply(result, unit, limit, layers, nets, include_hidden), indent=1)
+    reply = geo.area_reply(result, unit, limit, layers, nets, include_hidden)
+    if out_file:
+        summary = {k: v for k, v in reply.items() if k != "objects"}
+        summary["by_kind"] = _count_by(reply["objects"], "kind")
+        return _write_out_file(out_file, reply, summary)
+    return json.dumps(reply, indent=1)
 
 
 @_tool()
@@ -7783,10 +7814,16 @@ async def layout_duplicator_apply(ctx: Context, source_designators: list, destin
     return json.dumps(result, indent=2)
     
 @_tool(read_only=True)
-async def get_pcb_rules(ctx: Context) -> str:
+async def get_pcb_rules(ctx: Context, out_file: str = "") -> str:
     """
     Get all design rules from the current Altium PCB
-    
+
+    Args:
+        out_file (str): Write the rules to this JSON file and return only a
+            summary (how many rules, how many enabled, how many of each
+            rule_kind); a board's rules can run to tens of thousands of
+            characters.
+
     Returns:
         str: JSON array of PCB design rules: name, enabled, priority (1 is
              the highest within a rule kind), descriptor, rule_kind and the
@@ -7812,8 +7849,19 @@ async def get_pcb_rules(ctx: Context) -> str:
     if not rules_data:
         logger.info("No PCB rules found")
         return json.dumps({"message": "No PCB rules found in the current document"})
-    
+
     logger.info(f"Retrieved PCB rules data")
+    if out_file:
+        rules = rules_data
+        if isinstance(rules, str):
+            try:
+                rules = json.loads(rules, strict=False)
+            except json.JSONDecodeError:
+                pass
+        listed = rules if isinstance(rules, list) else []
+        return _write_out_file(out_file, rules, {
+            "rules": len(listed), "enabled": sum(1 for r in listed if isinstance(r, dict) and r.get("enabled")),
+            "by_kind": _count_by(listed, "rule_kind")})
     return json.dumps(rules_data, indent=2)
 
 @_tool()
