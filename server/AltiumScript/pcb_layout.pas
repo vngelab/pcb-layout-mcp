@@ -417,11 +417,30 @@ begin
         Result := FindBoardNet(Board, Name);
 end;
 
+// Whether a spec record (Kind its first field) may lie off copper with non_copper:
+// tracks, arcs, fills and regions; vias, pours and cutouts are copper only
+function LayoutDrawKind(Kind: String): Boolean;
+begin
+    Result := (Kind = 'T') or (Kind = 'A') or (Kind = 'F') or (Kind = 'R');
+end;
+
+// The layer of a T, A, F or R record: ResolveDrawLayer with non_copper (a
+// copper layer is found as without it), else ResolveBoardLayer as always
+function LayoutDrawLayer(Board: IPCB_Board; Name: String; NonCopper: Boolean): Integer;
+begin
+    if NonCopper then
+        Result := ResolveDrawLayer(Board, Name)
+    else
+        Result := ResolveBoardLayer(Board, Name);
+end;
+
 // The problem with one record of a place_copper spec, or '' when it is fine:
-// its net must be on the board and its layers must be signal layers
-function LayoutCheckRecord(Board: IPCB_Board; Line: String): String;
+// its net must be on the board and its layers must be signal layers. With
+// NonCopper a track, arc, fill or region may lie on the Keep-Out Layer or an
+// enabled mechanical layer instead, with no net.
+function LayoutCheckRecord(Board: IPCB_Board; Line: String; NonCopper: Boolean): String;
 var
-    Kind, NetName : String;
+    Kind, NetName, LayerName : String;
     Layer, Layer2 : Integer;
 begin
     Result := '';
@@ -446,9 +465,24 @@ begin
     else
     begin
         NetName := GetFieldFromPipeString(Line, 2);
-        Layer := ResolveBoardLayer(Board, GetFieldFromPipeString(Line, 1));
-        if not LayoutIsSignal(Layer) then
-            Result := GetFieldFromPipeString(Line, 1) + ' is not a signal layer of this board';
+        LayerName := GetFieldFromPipeString(Line, 1);
+        Layer := ResolveBoardLayer(Board, LayerName);
+        if (Layer = eNoLayer) and NonCopper and LayoutDrawKind(Kind) then
+        begin
+            // not copper: the Keep-Out Layer or a mechanical layer, no net
+            Layer := ResolveDrawLayer(Board, LayerName);
+            if Layer = eNoLayer then
+                Result := LayerName + ' is not a signal layer, the Keep-Out Layer or an enabled mechanical layer of this board'
+            else if NetName <> '' then
+                Result := 'net ' + NetName + ' on ' + LayerName + ': keepout and mechanical drawing has no net';
+        end
+        else if not LayoutIsSignal(Layer) then
+        begin
+            if (Layer = eNoLayer) and LayoutDrawKind(Kind) and (ResolveDrawLayer(Board, LayerName) <> eNoLayer) then
+                Result := LayerName + ' is not a signal layer; give non_copper to draw on the Keep-Out Layer or a mechanical layer'
+            else
+                Result := LayerName + ' is not a signal layer of this board';
+        end;
     end;
     if (Result = '') and (NetName <> '') and (FindBoardNet(Board, NetName) = nil) then
         Result := 'net not found on the board: ' + NetName;
@@ -527,8 +561,10 @@ end;
 
 // Add a copper region (an R record, Kind 0) or a pour cutout (a U record,
 // Kind 1) and the S records after it (from line Start); the server writes arc
-// edges as straight pieces
-function LayoutAddRegion(Board: IPCB_Board; Spec: TStringList; Start: Integer; Kind: Integer): IPCB_Region;
+// edges as straight pieces. With NonCopper a region may lie on the Keep-Out
+// Layer or a mechanical layer (LayoutCheckRecord let it through)
+function LayoutAddRegion(Board: IPCB_Board; Spec: TStringList; Start: Integer; Kind: Integer;
+                         NonCopper: Boolean): IPCB_Region;
 var
     Region : IPCB_Region;
     Points : TStringList;
@@ -546,7 +582,10 @@ begin
         end;
         Region := PCBServer.PCBObjectFactory(eRegionObject, eNoDimension, eCreate_Default);
         Region.SetOutlineContour(OutlineContour(Board, Points));
-        Region.Layer := LayoutLayer(Board, GetFieldFromPipeString(Line, 1));
+        if (Kind = 0) and NonCopper then
+            Region.Layer := LayoutDrawLayer(Board, GetFieldFromPipeString(Line, 1), True)
+        else
+            Region.Layer := LayoutLayer(Board, GetFieldFromPipeString(Line, 1));
         Region.Kind := Kind;
         if (Kind = 0) and (GetFieldFromPipeString(Line, 2) <> '') then
             Region.Net := LayoutNet(Board, GetFieldFromPipeString(Line, 2));
@@ -561,8 +600,10 @@ end;
 // (records as get_layout writes them, see pcb_layout.py) to the focused board
 // in one undo step. Every record is checked first, so a bad one adds nothing.
 // Pours are added last and poured in the order of the spec (the server sorts
-// them by pour index), around the copper added before them.
-function PlaceCopper(SpecPath: String): String;
+// them by pour index), around the copper added before them. With NonCopper
+// tracks, arcs, fills and regions may also lie on the Keep-Out Layer or a
+// mechanical layer (with no net); vias, pours and cutouts stay copper.
+function PlaceCopper(SpecPath: String; NonCopper: Boolean): String;
 var
     Board    : IPCB_Board;
     Spec     : TStringList;
@@ -596,7 +637,7 @@ begin
         Spec.LoadFromFile(SpecPath);
         for i := 0 to Spec.Count - 1 do
         begin
-            Problem := LayoutCheckRecord(Board, Spec[i]);
+            Problem := LayoutCheckRecord(Board, Spec[i], NonCopper);
             if (Problem <> '') and (Problems.Count < 20) then
                 Problems.Add('"' + JSONEscapeString('line ' + IntToStr(i + 1) + ': ' + Problem) + '"');
         end;
@@ -620,7 +661,7 @@ begin
                 if Kind = 'T' then
                 begin
                     Prim := PCBServer.PCBObjectFactory(eTrackObject, eNoDimension, eCreate_Default);
-                    Prim.Layer := ResolveBoardLayer(Board, GetFieldFromPipeString(Line, 1));
+                    Prim.Layer := LayoutDrawLayer(Board, GetFieldFromPipeString(Line, 1), NonCopper);
                     Prim.Width := StrToInt(GetFieldFromPipeString(Line, 3));
                     Prim.x1 := Board.XOrigin + StrToInt(GetFieldFromPipeString(Line, 4));
                     Prim.y1 := Board.YOrigin + StrToInt(GetFieldFromPipeString(Line, 5));
@@ -633,7 +674,7 @@ begin
                 else if Kind = 'A' then
                 begin
                     Prim := PCBServer.PCBObjectFactory(eArcObject, eNoDimension, eCreate_Default);
-                    Prim.Layer := ResolveBoardLayer(Board, GetFieldFromPipeString(Line, 1));
+                    Prim.Layer := LayoutDrawLayer(Board, GetFieldFromPipeString(Line, 1), NonCopper);
                     Prim.LineWidth := StrToInt(GetFieldFromPipeString(Line, 3));
                     Prim.XCenter := Board.XOrigin + StrToInt(GetFieldFromPipeString(Line, 4));
                     Prim.YCenter := Board.YOrigin + StrToInt(GetFieldFromPipeString(Line, 5));
@@ -670,7 +711,7 @@ begin
                 else if Kind = 'F' then
                 begin
                     Prim := PCBServer.PCBObjectFactory(eFillObject, eNoDimension, eCreate_Default);
-                    Prim.Layer := ResolveBoardLayer(Board, GetFieldFromPipeString(Line, 1));
+                    Prim.Layer := LayoutDrawLayer(Board, GetFieldFromPipeString(Line, 1), NonCopper);
                     Prim.X1Location := Board.XOrigin + StrToInt(GetFieldFromPipeString(Line, 3));
                     Prim.Y1Location := Board.YOrigin + StrToInt(GetFieldFromPipeString(Line, 4));
                     Prim.X2Location := Board.XOrigin + StrToInt(GetFieldFromPipeString(Line, 5));
@@ -682,12 +723,12 @@ begin
                 end
                 else if Kind = 'R' then
                 begin
-                    LayoutAddRegion(Board, Spec, i, 0);
+                    LayoutAddRegion(Board, Spec, i, 0, NonCopper);
                     nR := nR + 1;
                 end
                 else if Kind = 'U' then
                 begin
-                    LayoutAddRegion(Board, Spec, i, 1);
+                    LayoutAddRegion(Board, Spec, i, 1, False);
                     nU := nU + 1;
                 end;
             end;
@@ -735,6 +776,7 @@ begin
         AddJSONInteger(Props, 'fills', nF);
         AddJSONInteger(Props, 'regions', nR);
         AddJSONInteger(Props, 'cutouts', nU);
+        if NonCopper then AddJSONBoolean(Props, 'non_copper', True);
         Props.Add(BuildJSONArray(PourList, 'pours'));
         AddJSONProperty(Props, 'board', Board.FileName);
         Result := BuildJSONObject(Props);

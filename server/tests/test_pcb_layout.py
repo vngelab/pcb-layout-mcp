@@ -82,6 +82,22 @@ class RoundTripTest(unittest.TestCase):
         self.assertTrue(lines[0].startswith("V|"))
         self.assertEqual([l.split("|")[2] for l in lines if l.startswith("G|")], ["B", "A"])
 
+    def test_non_copper_layers_pass_as_given(self):
+        # the layer name goes to Altium unchanged: Altium decides whether it
+        # is copper, the Keep-Out Layer or a mechanical layer
+        sq = [[0, 0], [10, 0], [10, 10]]
+        lines = pl.encode_copper({
+            "tracks": [{"net": "", "layer": "Keep-Out Layer", "width": 5, "start": [0, 0], "end": [100, 0]}],
+            "arcs": [{"net": "", "layer": "Mechanical 13", "width": 5, "center": [0, 0], "radius": 10,
+                      "start_angle": 0, "end_angle": 90}],
+            "fills": [{"net": "", "layer": "Board Outline", "corner1": [0, 0], "corner2": [10, 10]}],
+            "regions": [{"net": "", "layer": "Keep-Out Layer", "outline": sq}]})
+        self.assertEqual(lines[0], "T|Keep-Out Layer||50000|0|0|1000000|0")
+        self.assertTrue(lines[1].startswith("A|Mechanical 13||50000|"))
+        self.assertTrue(lines[2].startswith("F|Board Outline||"))
+        self.assertEqual(lines[3], "R|Keep-Out Layer|")
+        self.assertEqual(pl.describe_copper(lines)["tracks"][0]["layer"], "Keep-Out Layer")
+
     def test_angles_are_kept_without_a_transform(self):
         lines = pl.encode_copper({"arcs": [{"net": "", "layer": "Top Layer", "width": 5, "center": [0, 0],
                                             "radius": 10, "start_angle": 360, "end_angle": 90}]})

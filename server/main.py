@@ -4297,7 +4297,9 @@ async def get_pour_report(ctx: Context, names: list = None, net: str = "", layer
     result["flagged"] = sum(1 for p in polys if p.get("flags"))
     return json.dumps(result, indent=2, ensure_ascii=False)
 
-async def _edit_pcb_objects(params: dict, board_path: str) -> str:
+async def _edit_pcb_objects(params: dict, board_path: str, move_mils=None) -> str:
+    import pcb_edit
+
     response = await altium_bridge.execute_command("edit_pcb_objects", {**params, "board_path": board_path})
     if not response.get("success", False):
         return json.dumps({"success": False, "error": response.get("error", "unknown error")})
@@ -4308,24 +4310,43 @@ async def _edit_pcb_objects(params: dict, board_path: str) -> str:
         result["warning"] = "No object matched the filters."
     elif result.get("matched", 0) > len(result.get("objects", [])):
         result["note"] = f"objects lists the first {len(result.get('objects', []))} of {result['matched']}."
+    if move_mils is not None:
+        # objects are listed where they were: show where each goes
+        result["move_mils"] = list(move_mils)
+        for obj in result.get("objects", []):
+            to = pcb_edit.moved_to(obj, move_mils)
+            if to is not None:
+                obj["moved_to"] = to
+        if result.get("polygons_not_moved"):
+            result["polygons_note"] = (f"{result['polygons_not_moved']} polygon pours or cutouts matched and were "
+                                       "not moved: move the outline in Altium and repour.")
     return json.dumps(result, indent=2)
 
 @_tool()
 async def delete_pcb_objects(ctx: Context, kinds: list = None, net: str = "", layer: str = "",
                              area: list = None, designators: list = None, margin_mils: float = 40,
-                             include_locked: bool = False, dry_run: bool = False, board_path: str = "") -> str:
+                             include_locked: bool = False, non_copper: bool = False, dry_run: bool = False,
+                             board_path: str = "") -> str:
     """
     Delete copper from a PCB: tracks, arcs, vias, polygon pours, copper
-    regions, fills or pour cutouts. Use it to rip up routing.
+    regions, fills or pour cutouts. Use it to rip up routing. With
+    non_copper, delete keepout and mechanical drawing instead.
 
     Objects are picked by every filter given: kinds, net, layer and area,
     or a group's copper by designators. At least one must narrow the match;
-    deleting all the copper on the board is refused. Only copper is ever
-    touched: never pads, anything belonging to a component, keepouts, or
-    objects on other layers (board outline, silkscreen, mechanical). The
-    copper a pour poured goes with its pour. Locked objects are left alone
-    and listed, unless include_locked. One undo step in Altium. Use dry_run
-    first to see what would go.
+    deleting all the copper on the board is refused. Without non_copper
+    only copper is touched: never pads, anything belonging to a component,
+    keepouts, or objects on other layers (board outline, silkscreen,
+    mechanical). The copper a pour poured goes with its pour. Locked objects
+    are left alone and listed, unless include_locked. One undo step in
+    Altium. Use dry_run first to see what would go.
+
+    With non_copper, layer is required and only tracks, arcs, fills and
+    regions on that one layer are matched: on the Keep-Out Layer or a
+    mechanical layer, or the keepouts on a copper layer. Copper, pads, text
+    and anything of a component are never matched this way. The board
+    outline usually lies on a mechanical layer: narrow by area and look at
+    the dry run before deleting there.
 
     Deleting copper inside a pour leaves the pour as it was: repour it.
     Remove a via stitching group with Altium's own command rather than
@@ -4333,10 +4354,15 @@ async def delete_pcb_objects(ctx: Context, kinds: list = None, net: str = "", la
 
     Args:
         kinds (list): Some of "track", "arc", "via", "polygon", "region",
-            "fill", "cutout" (a pour cutout). Empty: all but cutouts.
+            "fill", "cutout" (a pour cutout). Empty: all but cutouts. With
+            non_copper, some of "track", "arc", "fill", "region"; empty: all
+            four.
         net (str): Only objects on this net.
         layer (str): Only objects on this copper layer, by stack name or
             Altium's name ("Top Layer"); a via matches every layer it spans.
+            With non_copper: "Keep-Out Layer", a mechanical layer
+            ("Mechanical 13" or its name in the stack), or a copper layer
+            for its keepouts.
         area (list): [x1, y1, x2, y2] in mils from the board origin; only
             objects lying inside it.
         designators (list): Rip up a group's copper, as get_layout lists it:
@@ -4345,19 +4371,22 @@ async def delete_pcb_objects(ctx: Context, kinds: list = None, net: str = "", la
             pad on another part) wherever it runs.
         margin_mils (float): See designators (default 40).
         include_locked (bool): Delete locked objects too.
+        non_copper (bool): Delete keepout and mechanical objects on layer
+            instead of copper (see above).
         dry_run (bool): List what matches without deleting.
         board_path (str): Full path of the .PcbDoc; empty for the focused
             board, or the one the PCB tools last used.
 
     Returns:
         str: JSON with matched, deleted, the first 50 objects (kind, net,
-             layer, position in mils), and locked_skipped with the first
-             20 locked objects left alone.
+             layer, position in mils; "keepout": true for a keepout), and
+             locked_skipped with the first 20 locked objects left alone.
     """
     import pcb_edit
 
     board_path = long_path(board_path)
-    params, error = pcb_edit.filters(kinds, net, layer, area, designators, margin_mils, include_locked)
+    params, error = pcb_edit.filters(kinds, net, layer, area, designators, margin_mils, include_locked,
+                                     non_copper)
     if error:
         return json.dumps({"success": False, "error": error})
     if not pcb_edit.narrowed(kinds, net, layer, area, designators):
@@ -4373,21 +4402,32 @@ async def modify_pcb_objects(ctx: Context, kinds: list = None, net: str = "", la
                              area: list = None, designators: list = None, margin_mils: float = 40,
                              width_mils: float = None, via_diameter_mils: float = None,
                              via_hole_mils: float = None, new_net: str = None, new_layer: str = "",
-                             include_locked: bool = False, dry_run: bool = False, board_path: str = "") -> str:
+                             move_mils: list = None, include_locked: bool = False, non_copper: bool = False,
+                             dry_run: bool = False, board_path: str = "") -> str:
     """
     Change copper on a PCB: the width of tracks and arcs, the size of vias,
-    the net, or the layer.
+    the net, the layer, or the position. With non_copper, change keepout
+    and mechanical drawing instead.
 
     Objects are picked as for delete_pcb_objects, and at least one filter
     must narrow the match. Each change applies where it makes sense:
     width_mils to tracks and arcs, via_diameter_mils and via_hole_mils to
     vias, new_layer to tracks, arcs, fills and regions, new_net to all ("" removes
-    the net). A via whose hole would not fit inside its diameter is left as
-    it is and counted. A polygon given another net pours again. Locked
-    objects are left alone unless include_locked. One undo step in Altium.
+    the net), move_mils to tracks, arcs, fills, regions and vias. A via whose
+    hole would not fit inside its diameter is left as it is and counted. A
+    polygon given another net pours again. Polygons and cutouts are never
+    moved: naming them in kinds with move_mils is refused, and ones matched
+    by default stay put and are counted. Locked objects are left alone
+    unless include_locked. One undo step in Altium.
+
+    With non_copper the objects are those delete_pcb_objects matches with
+    it, on the one layer given. new_layer then keeps them on the same sort
+    of layer: a keepout on copper goes to another copper layer, a Keep-Out
+    or mechanical object to the Keep-Out Layer or a mechanical layer.
+    new_net is refused: they have no net.
 
     Changed copper inside a pour leaves the pour as it was: repour it, and
-    run DRC after changing widths or via sizes.
+    run DRC after changing widths, via sizes or positions.
 
     Args:
         kinds, net, layer, area, designators, margin_mils, include_locked:
@@ -4397,32 +4437,43 @@ async def modify_pcb_objects(ctx: Context, kinds: list = None, net: str = "", la
             is checked against each via's other size.
         new_net (str): New net; "" removes the net; leave out to keep it.
         new_layer (str): Copper layer to move tracks, arcs, fills and
-            regions to.
-        dry_run (bool): List what matches without changing it.
+            regions to; with non_copper, as described above.
+        move_mils (list): [dx, dy] in mils to move the objects by, for
+            example [0, -50] to move them 50 mil down.
+        non_copper (bool): Change keepout and mechanical objects on layer
+            instead of copper (see above).
+        dry_run (bool): List what matches without changing it; with
+            move_mils each object shows moved_to.
         board_path (str): Full path of the .PcbDoc; empty for the focused
             board, or the one the PCB tools last used.
 
     Returns:
         str: JSON with matched, changed, unchanged (matched objects none of
              the changes applies to), vias_left_as_hole_would_not_fit,
-             locked_skipped, and the first 50 objects as they were.
+             locked_skipped, and the first 50 objects as they were. With
+             move_mils also move_mils, polygons_not_moved, and moved_to
+             on each object that moves.
     """
     import pcb_edit
 
     board_path = long_path(board_path)
-    params, error = pcb_edit.filters(kinds, net, layer, area, designators, margin_mils, include_locked)
+    params, error = pcb_edit.filters(kinds, net, layer, area, designators, margin_mils, include_locked,
+                                     non_copper)
     if error:
         return json.dumps({"success": False, "error": error})
     if not pcb_edit.narrowed(kinds, net, layer, area, designators):
         return json.dumps({"success": False, "error": (
             "Give at least one filter (kinds, net, layer, area or designators): this would change all the "
             "copper on the board.")})
-    change, error = pcb_edit.changes(width_mils, via_diameter_mils, via_hole_mils, new_net, new_layer)
+    change, error = pcb_edit.changes(width_mils, via_diameter_mils, via_hole_mils, new_net, new_layer,
+                                     move_mils, non_copper)
+    if not error:
+        error = pcb_edit.move_error(kinds, move_mils)
     if error:
         return json.dumps({"success": False, "error": error})
     logger.info(f"Modifying PCB objects {params}: {change} (dry run: {dry_run})")
     return await _edit_pcb_objects({**params, **change, "action": "modify",
-                                    "dry_run": "true" if dry_run else "false"}, board_path)
+                                    "dry_run": "true" if dry_run else "false"}, board_path, move_mils)
 
 MUTATING_COMMANDS.add("edit_pcb_objects")
 
@@ -5789,12 +5840,15 @@ async def get_layout(ctx: Context, designators: list = None, area: list = None, 
 async def place_copper(ctx: Context, tracks: list = None, arcs: list = None, vias: list = None, fills: list = None,
                        regions: list = None, cutouts: list = None, pours: list = None, layout: dict = None,
                        transform: dict = None,
-                       rename_nets: dict = None, board_path: str = "", dry_run: bool = False) -> str:
+                       rename_nets: dict = None, non_copper: bool = False, board_path: str = "",
+                       dry_run: bool = False) -> str:
     """
     Add copper to a PCB in one undo step: tracks and arcs at any angle, vias,
     fills, copper regions and polygon pours (arc edges, island and neck
-    removal, pour order). Everything is checked first (each net must exist,
-    each layer must be a signal layer), so a bad entry adds nothing. Pours go
+    removal, pour order). With non_copper, tracks, arcs, fills and regions
+    may also be drawn on the Keep-Out Layer or a mechanical layer. Everything
+    is checked first (each net must exist, each layer must be a signal
+    layer), so a bad entry adds nothing. Pours go
     in last, in pour_index order, and are poured around the copper added
     with them. The nets the copper is on are analyzed afterwards, so the
     ratsnest is current (this can join straight track segments that continue
@@ -5824,6 +5878,15 @@ async def place_copper(ctx: Context, tracks: list = None, arcs: list = None, via
                 start_angle, end_angle}} for an arc edge to the next vertex.
     net "" is no net. Coordinates are mils from the board origin.
 
+    With non_copper, a track, arc, fill or region may name the Keep-Out
+    Layer ("Keep-Out Layer"), or an enabled mechanical layer ("Mechanical
+    13" or its name in the stack), and must then have net "". Vias, pours
+    and cutouts stay on copper, and entries on copper layers are added as
+    without it. A keepout outline on Mechanical 13, for example:
+        place_copper(non_copper=True, tracks=[
+            {"net": "", "layer": "Mechanical 13", "width": 5,
+             "start": [0, 0], "end": [1000, 0]}, ...])
+
     Args:
         tracks, arcs, vias, fills, regions, cutouts, pours (list): Copper
             to add.
@@ -5833,6 +5896,9 @@ async def place_copper(ctx: Context, tracks: list = None, arcs: list = None, via
             about "about": [x, y], default the origin), "mirror" (mirror x
             before rotating)}. Fills only shift.
         rename_nets (dict): {old net: new net}, e.g. to repeat a channel.
+        non_copper (bool): Also draw tracks, arcs, fills and regions on the
+            Keep-Out Layer or a mechanical layer (see above). Without it an
+            entry on such a layer is refused, and nothing is added.
         board_path (str): Full path of the .PcbDoc; empty for the focused
             board, or the one the PCB tools last used.
         dry_run (bool): Add nothing and do not go to Altium: check the
@@ -5869,15 +5935,21 @@ async def place_copper(ctx: Context, tracks: list = None, arcs: list = None, via
         return json.dumps({"success": False, "error": "Nothing to add"})
     if dry_run:
         copper = pcb_layout.describe_copper(lines)
-        return json.dumps({"success": True, "dry_run": True, "counts": {k: len(v) for k, v in copper.items()},
-                           "would_add": copper,
-                           "not_checked": ("nets and layers against the board: Altium checks them when the "
-                                           "copper is added, and adds nothing if one is wrong")}, indent=1)
+        result = {"success": True, "dry_run": True, "counts": {k: len(v) for k, v in copper.items()},
+                  "would_add": copper,
+                  "not_checked": ("nets and layers against the board: Altium checks them when the "
+                                  "copper is added, and adds nothing if one is wrong")}
+        if non_copper:
+            result["non_copper"] = True
+        return json.dumps(result, indent=1)
     fd, spec = tempfile.mkstemp(prefix="copper_spec_", suffix=".txt", dir=EXCHANGE_DIR)
     os.close(fd)
     try:
         write_altium_text(spec, "\n".join(lines) + "\n")
         params = {"copper_spec_file": spec}
+        if non_copper:
+            # the flag goes with the command, the spec stays as get_layout writes it
+            params["non_copper"] = "true"
         if board_path:
             params["board_path"] = long_path(board_path)
         response = await altium_bridge.execute_command("place_copper", params,

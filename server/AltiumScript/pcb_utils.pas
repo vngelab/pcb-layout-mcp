@@ -5062,16 +5062,45 @@ begin
     end;
 end;
 
+// The kind of a free primitive the two act on with non_copper, or '': a
+// track, arc, fill or region (Kind 0) that is a keepout on a copper layer, or
+// lies on Layer when that is not copper (the Keep-Out Layer or a mechanical
+// layer, as ResolveDrawLayer found it). Plain copper, vias, polygons, pads,
+// text and anything of a component are never matched this way.
+function NonCopperKind(Prim: IPCB_Primitive; Layer: Integer): String;
+var
+    Copper : Boolean;
+begin
+    Result := '';
+    if Prim.InComponent or Prim.InPolygon then Exit;
+    Copper := (Prim.Layer >= eTopLayer) and (Prim.Layer <= eBottomLayer);
+    if Copper and (not Prim.IsKeepout) then Exit;
+    if (not Copper) and (Prim.Layer <> Layer) then Exit;
+    case Prim.ObjectId of
+        eTrackObject:  Result := 'track';
+        eArcObject:    Result := 'arc';
+        eFillObject:   Result := 'fill';
+        eRegionObject: if Prim.Kind = 0 then Result := 'region';
+    end;
+end;
+
+// EditableKind, or NonCopperKind with non_copper
+function EditKind(Prim: IPCB_Primitive; NonCopper: Boolean; Layer: Integer): String;
+begin
+    if NonCopper then Result := NonCopperKind(Prim, Layer) else Result := EditableKind(Prim);
+end;
+
 // The primitives matching every filter: Kinds is '|track|via|...|', NetName
 // and LayerName '' for any, Area 'x1|y1|x2|y2' (internal units from the board
 // origin) or '' for anywhere; an object matches the area when it lies inside.
 // A via matches a layer it spans. With Designators (upper-case names), the
 // group's copper as get_layout lists it: inside Area (or the group's extent
 // grown by Margin) or on one of the group's own nets. Locked objects are
-// left out unless IncludeLocked, and listed in Locked.
+// left out unless IncludeLocked, and listed in Locked. With NonCopper the
+// kinds are NonCopperKind's, and Layer is always given.
 function MatchPCBObjects(Board: IPCB_Board; Kinds: String; NetName: String; Layer: Integer;
                          Area: String; Designators: TStringList; Margin: Integer; IncludeLocked: Boolean;
-                         Found: TInterfaceList; Locked: TInterfaceList): Integer;
+                         NonCopper: Boolean; Found: TInterfaceList; Locked: TInterfaceList): Integer;
 var
     Iterator : IPCB_BoardIterator;
     Prim     : IPCB_Primitive;
@@ -5114,7 +5143,7 @@ begin
     Prim := Iterator.FirstPCBObject;
     while Prim <> nil do
     begin
-        Kind := EditableKind(Prim);
+        Kind := EditKind(Prim, NonCopper, Layer);
         Ok := (Kind <> '') and (Pos('|' + Kind + '|', Kinds) > 0);
         if Ok and (NetName <> '') then
             Ok := (Prim.Net <> nil) and (UpperCase(Prim.Net.Name) = UpperCase(NetName));
@@ -5152,15 +5181,17 @@ begin
     Result := Found.Count;
 end;
 
-// One matched object for the result: kind, net, layer, position in mils
-function PCBObjectJSON(Board: IPCB_Board; Prim: IPCB_Primitive): String;
+// One matched object for the result: kind, net, layer, position in mils. An
+// object off copper has the board's name of its layer; a keepout, or an
+// object on the Keep-Out Layer, has "keepout": true.
+function PCBObjectJSON(Board: IPCB_Board; Prim: IPCB_Primitive; Kind: String): String;
 var
     Item : TStringList;
     R    : TCoordRect;
 begin
     Item := TStringList.Create;
     try
-        AddJSONProperty(Item, 'kind', EditableKind(Prim));
+        AddJSONProperty(Item, 'kind', Kind);
         if Prim.Net <> nil then AddJSONProperty(Item, 'net', Prim.Net.Name) else AddJSONProperty(Item, 'net', '');
         if Prim.ObjectId = eViaObject then
         begin
@@ -5172,7 +5203,12 @@ begin
         end
         else
         begin
-            AddJSONProperty(Item, 'layer', Layer2String(Prim.Layer));
+            if (Prim.Layer >= eTopLayer) and (Prim.Layer <= eBottomLayer) then
+                AddJSONProperty(Item, 'layer', Layer2String(Prim.Layer))
+            else
+                AddJSONProperty(Item, 'layer', DrawLayerName(Board, Prim.Layer));
+            if Prim.IsKeepout or (Prim.Layer = String2Layer('Keep Out Layer')) then
+                AddJSONBoolean(Item, 'keepout', True);
             if Prim.ObjectId = eTrackObject then
             begin
                 AddJSONNumber(Item, 'x1', CoordToMils(Prim.x1 - Board.XOrigin));
@@ -5202,20 +5238,26 @@ end;
 // with DryRun nothing changes and the matches are listed. Modify sets what is
 // given: Width (tracks, arcs), ViaSize and ViaHole (vias), the net when SetNet
 // ('' removes it), NewLayerName (tracks, arcs, fills, regions); -1 or ''
-// leaves a value alone. All of it is one undo step.
+// leaves a value alone. With DoMove, tracks, arcs, fills, regions and vias
+// move by MoveX, MoveY (internal units); polygons and cutouts do not (a pour
+// would have to pour again) and are counted. With NonCopper the objects are
+// NonCopperKind's on LayerName, which must be given; NewLayerName then names
+// a layer of the same sort (copper for a keepout on copper, Keep-Out or
+// mechanical for the rest) and the net is never set. All of it is one undo step.
 function EditPCBObjects(Action: String; Kinds: String; NetName: String; LayerName: String; Area: String;
                         DesignatorText: String; Margin: Integer; IncludeLocked: Boolean;
                         DryRun: Boolean; Width: Integer; ViaSize: Integer; ViaHole: Integer;
-                        SetNet: Boolean; NewNetName: String; NewLayerName: String): String;
+                        SetNet: Boolean; NewNetName: String; NewLayerName: String;
+                        NonCopper: Boolean; DoMove: Boolean; MoveX: Integer; MoveY: Integer): String;
 var
     Board    : IPCB_Board;
     Found, Polys, Locked : TInterfaceList;
     Prim     : IPCB_Primitive;
-    Layer, NewLayer, i, Changed, Skipped, BadSize, NewSize, NewHole : Integer;
+    Layer, NewLayer, i, Changed, Skipped, BadSize, NewSize, NewHole, NotMoved : Integer;
     NewNet   : IPCB_Net;
     Kind     : String;
     Items, Props, LockedItems, Designators : TStringList;
-    Did      : Boolean;
+    Did, LayerCopper, NewCopper : Boolean;
 begin
     Board := GetBoardSafe(0);
     if Board = nil then
@@ -5228,14 +5270,40 @@ begin
         Result := 'ERROR: Net not found on the board: ' + NetName;
         Exit;
     end;
+    if NonCopper and (LayerName = '') then
+    begin
+        // without a layer it would match the board outline on every mechanical layer
+        Result := 'ERROR: non_copper needs a layer: the Keep-Out Layer, a mechanical layer, or a copper layer for its keepouts';
+        Exit;
+    end;
+    if NonCopper and SetNet then
+    begin
+        Result := 'ERROR: new_net does not apply with non_copper: keepouts and mechanical objects have no net';
+        Exit;
+    end;
     Layer := eNoLayer;
     if LayerName <> '' then
     begin
-        Layer := ResolveBoardLayer(Board, LayerName);
-        if Layer = eNoLayer then
+        if NonCopper then
         begin
-            Result := 'ERROR: ' + LayerName + ' is not a copper layer of this board';
-            Exit;
+            Layer := ResolveDrawLayer(Board, LayerName);
+            if Layer = eNoLayer then
+            begin
+                Result := 'ERROR: ' + LayerName + ' is not a copper layer, the Keep-Out Layer or an enabled mechanical layer of this board';
+                Exit;
+            end;
+        end
+        else
+        begin
+            Layer := ResolveBoardLayer(Board, LayerName);
+            if Layer = eNoLayer then
+            begin
+                if ResolveDrawLayer(Board, LayerName) <> eNoLayer then
+                    Result := 'ERROR: ' + LayerName + ' is not a copper layer; give non_copper to act on keepouts and mechanical layers'
+                else
+                    Result := 'ERROR: ' + LayerName + ' is not a copper layer of this board';
+                Exit;
+            end;
         end;
     end;
     NewNet := nil;
@@ -5251,11 +5319,38 @@ begin
     NewLayer := eNoLayer;
     if NewLayerName <> '' then
     begin
-        NewLayer := ResolveBoardLayer(Board, NewLayerName);
-        if NewLayer = eNoLayer then
+        if NonCopper then
         begin
-            Result := 'ERROR: ' + NewLayerName + ' is not a copper layer of this board';
-            Exit;
+            NewLayer := ResolveDrawLayer(Board, NewLayerName);
+            if NewLayer = eNoLayer then
+            begin
+                Result := 'ERROR: ' + NewLayerName + ' is not a copper layer, the Keep-Out Layer or an enabled mechanical layer of this board';
+                Exit;
+            end;
+            // Copper and the rest do not trade places: a keepout on copper
+            // stays on copper, a Keep-Out or mechanical line stays off it
+            LayerCopper := (Layer >= eTopLayer) and (Layer <= eBottomLayer);
+            NewCopper := (NewLayer >= eTopLayer) and (NewLayer <= eBottomLayer);
+            if LayerCopper and (not NewCopper) then
+            begin
+                Result := 'ERROR: keepouts on ' + LayerName + ' can only move to another copper layer, not to ' + NewLayerName;
+                Exit;
+            end;
+            if (not LayerCopper) and NewCopper then
+            begin
+                Result := 'ERROR: objects on ' + LayerName + ' cannot move to the copper layer ' + NewLayerName +
+                          '; draw copper with place_copper instead';
+                Exit;
+            end;
+        end
+        else
+        begin
+            NewLayer := ResolveBoardLayer(Board, NewLayerName);
+            if NewLayer = eNoLayer then
+            begin
+                Result := 'ERROR: ' + NewLayerName + ' is not a copper layer of this board; copper does not move to the Keep-Out or a mechanical layer';
+                Exit;
+            end;
         end;
     end;
 
@@ -5268,15 +5363,24 @@ begin
     Designators := TStringList.Create;
     try
         Designators.Text := UpperCase(StringReplace(DesignatorText, ';', #13#10, REPLACEALL));
-        MatchPCBObjects(Board, Kinds, NetName, Layer, Area, Designators, Margin, IncludeLocked, Found, Locked);
+        MatchPCBObjects(Board, Kinds, NetName, Layer, Area, Designators, Margin, IncludeLocked, NonCopper,
+                        Found, Locked);
         for i := 0 to Found.Count - 1 do
-            if i < 50 then Items.Add(PCBObjectJSON(Board, Found.Items[i]));
+            if i < 50 then Items.Add(PCBObjectJSON(Board, Found.Items[i], EditKind(Found.Items[i], NonCopper, Layer)));
         for i := 0 to Locked.Count - 1 do
-            if i < 20 then LockedItems.Add(PCBObjectJSON(Board, Locked.Items[i]));
+            if i < 20 then LockedItems.Add(PCBObjectJSON(Board, Locked.Items[i], EditKind(Locked.Items[i], NonCopper, Layer)));
 
         Changed := 0;
         Skipped := 0;
         BadSize := 0;
+        // polygons and cutouts stay where they are: counted in a dry run too
+        NotMoved := 0;
+        if DoMove and (Action = 'modify') then
+            for i := 0 to Found.Count - 1 do
+            begin
+                Kind := EditKind(Found.Items[i], NonCopper, Layer);
+                if (Kind = 'polygon') or (Kind = 'cutout') then NotMoved := NotMoved + 1;
+            end;
         if (not DryRun) and (Found.Count > 0) then
         begin
             // PostProcess must run whatever happens, or Altium's undo stays broken
@@ -5293,7 +5397,7 @@ begin
                     end
                     else
                     begin
-                        Kind := EditableKind(Prim);
+                        Kind := EditKind(Prim, NonCopper, Layer);
                         Did := False;
                         PCBServer.SendMessageToRobots(Prim.I_ObjectAddress, c_Broadcast, PCBM_BeginModify, c_NoEventData);
                         if (Width >= 0) and (Kind = 'track') then begin Prim.Width := Width; Did := True; end;
@@ -5320,6 +5424,13 @@ begin
                             Prim.Layer := NewLayer;
                             Did := True;
                         end;
+                        // IPCB_Primitive.MoveByXY, as text and components move
+                        if DoMove and ((Kind = 'track') or (Kind = 'arc') or (Kind = 'fill') or (Kind = 'region')
+                                       or (Kind = 'via')) then
+                        begin
+                            Prim.MoveByXY(MoveX, MoveY);
+                            Did := True;
+                        end;
                         PCBServer.SendMessageToRobots(Prim.I_ObjectAddress, c_Broadcast, PCBM_EndModify, c_NoEventData);
                         if Did then Changed := Changed + 1 else Skipped := Skipped + 1;
                         if Did and (Kind = 'polygon') then Polys.Add(Prim);
@@ -5344,7 +5455,9 @@ begin
             AddJSONInteger(Props, 'changed', Changed);
             AddJSONInteger(Props, 'unchanged', Skipped);
             AddJSONInteger(Props, 'vias_left_as_hole_would_not_fit', BadSize);
+            if DoMove then AddJSONInteger(Props, 'polygons_not_moved', NotMoved);
         end;
+        AddJSONBoolean(Props, 'non_copper', NonCopper);
         if Items.Count > 0 then Props.Add(BuildJSONArray(Items, 'objects')) else Props.Add('"objects": []');
         AddJSONInteger(Props, 'locked_skipped', Locked.Count);
         if LockedItems.Count > 0 then Props.Add(BuildJSONArray(LockedItems, 'locked'));

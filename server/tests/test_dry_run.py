@@ -136,6 +136,35 @@ class PlaceCopperDryRun(unittest.TestCase):
             self.assertEqual(dry, real, kw)
             self.assertEqual((real_bridge.sent, dry_bridge.sent), ([], []))
 
+    def test_non_copper_dry_run_shows_the_keepout_line(self):
+        keepout = [{"net": "", "layer": "Keep-Out Layer", "width": 5.0, "start": [0.0, 0.0], "end": [100.0, 0.0]}]
+        out, bridge = call("place_copper", dry_run=True, non_copper=True, tracks=keepout)
+        self.assertTrue(out["success"])
+        self.assertTrue(out["non_copper"])
+        self.assertEqual(out["would_add"]["tracks"], keepout)
+        self.assertEqual(bridge.sent, [])
+        # without the flag the dry run lists it all the same (Altium refuses the layer) and says nothing of it
+        out, _ = call("place_copper", dry_run=True, tracks=keepout)
+        self.assertEqual(out["would_add"]["tracks"], keepout)
+        self.assertNotIn("non_copper", out)
+
+    def test_non_copper_goes_with_the_command(self):
+        keepout = [{"net": "", "layer": "Mechanical 13", "width": 5.0, "start": [0.0, 0.0], "end": [100.0, 0.0]}]
+        sent = []
+
+        async def fake(command, params, timeout=None, **_):
+            with open(params["copper_spec_file"], encoding="utf-8-sig") as f:
+                sent.append((command, dict(params), f.read().splitlines()))
+            return {"success": True, "result": {"success": True, "tracks": 1}}
+        with mock.patch.object(main.altium_bridge, "execute_command", fake):
+            asyncio.run(main.place_copper(None, tracks=keepout, non_copper=True))
+            asyncio.run(main.place_copper(None, tracks=keepout))
+        # the same spec both times; only the flag differs
+        self.assertEqual(sent[0][2], pcb_layout.encode_copper({"tracks": keepout}))
+        self.assertEqual(sent[1][2], sent[0][2])
+        self.assertEqual(sent[0][1]["non_copper"], "true")
+        self.assertNotIn("non_copper", sent[1][1])
+
     def test_real_call_unchanged(self):
         sent = []
 

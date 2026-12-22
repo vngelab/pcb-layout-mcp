@@ -298,6 +298,69 @@ begin
     end;
 end;
 
+// A layer of Board that non-copper drawing and editing may use, called Name
+// (not case-sensitive): a copper layer as ResolveBoardLayer finds it, the
+// Keep-Out Layer ("Keep-Out Layer" or "Keep Out Layer"), or an enabled
+// mechanical layer by Altium's name ("Mechanical 13", "Mechanical Layer 13")
+// or by its name in the stack ("Board Outline"). eNoLayer for any other name:
+// overlays, paste, solder mask, a disabled mechanical layer. ResolveBoardLayer
+// stays copper only: vias and routing call it.
+function ResolveDrawLayer(Board: IPCB_Board; Name: String): Integer;
+var
+    U, Num : String;
+    N, i   : Integer;
+    Mech   : IPCB_MechanicalLayer;
+begin
+    Result := ResolveBoardLayer(Board, Name);
+    if Result <> eNoLayer then Exit;
+    U := UpperCase(Trim(Name));
+    if U = '' then Exit;
+    if (StringReplace(U, '-', ' ', REPLACEALL) = 'KEEP OUT LAYER')
+       or (U = UpperCase(Layer2String(String2Layer('Keep Out Layer')))) then
+    begin
+        Result := String2Layer('Keep Out Layer');
+        Exit;
+    end;
+    // "Mechanical 13" as the editor shows it, "Mechanical Layer 13" as
+    // String2Layer knows it; V7 ids, as Prim.Layer holds them past 16 (#32)
+    Num := '';
+    if Copy(U, 1, 17) = 'MECHANICAL LAYER ' then Num := Trim(Copy(U, 18, 8))
+    else if Copy(U, 1, 11) = 'MECHANICAL ' then Num := Trim(Copy(U, 12, 8));
+    N := StrToIntDef(Num, 0);
+    if (N >= 1) and (N <= MAX_MECH_LAYERS) then
+    begin
+        Mech := Board.LayerStack_V7.LayerObject_V7[ILayer.MechanicalLayer(N)];
+        if (Mech <> nil) and Mech.MechanicalLayerEnabled then Result := ILayer.MechanicalLayer(N);
+        Exit;
+    end;
+    for i := 1 to MAX_MECH_LAYERS do
+    begin
+        Mech := Board.LayerStack_V7.LayerObject_V7[ILayer.MechanicalLayer(i)];
+        if (Mech <> nil) and Mech.MechanicalLayerEnabled and (UpperCase(Mech.Name) = U) then
+        begin
+            Result := ILayer.MechanicalLayer(i);
+            Exit;
+        end;
+    end;
+end;
+
+// The name of a layer for a result: the board's own name of it ("Board
+// Outline" for Mechanical 1) when it has one, else Altium's name. Read from
+// the V7 stack, as Prim.Layer holds V7 ids.
+function DrawLayerName(Board: IPCB_Board; Layer: Integer): String;
+var
+    Obj : IPCB_LayerObject;
+begin
+    Result := '';
+    try
+        Obj := Board.LayerStack_V7.LayerObject_V7[Layer];
+        if Obj <> nil then Result := Obj.Name;
+    except
+        Result := '';
+    end;
+    if Result = '' then Result := Layer2String(Layer);
+end;
+
 // Bring a board to the front for a PCB command when none is focused: the
 // board the PCB tools last ran on while it is still open, else the only
 // board in the focused project (or, when that has none, in all open

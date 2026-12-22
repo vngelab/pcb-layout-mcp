@@ -935,7 +935,9 @@ begin
         RequestText(RequestData, 'dry_run', 'true') = 'true',
         StrToInt(RequestText(RequestData, 'width', '-1')), StrToInt(RequestText(RequestData, 'via_size', '-1')),
         StrToInt(RequestText(RequestData, 'via_hole', '-1')), RequestText(RequestData, 'set_net', 'false') = 'true',
-        RequestText(RequestData, 'new_net', ''), RequestText(RequestData, 'new_layer', ''));
+        RequestText(RequestData, 'new_net', ''), RequestText(RequestData, 'new_layer', ''),
+        RequestText(RequestData, 'non_copper', 'false') = 'true', RequestText(RequestData, 'move', 'false') = 'true',
+        StrToInt(RequestText(RequestData, 'move_x', '0')), StrToInt(RequestText(RequestData, 'move_y', '0')));
 end;
 
 // Function to execute query_objects, which_rule and query_restore (which
@@ -1632,7 +1634,9 @@ begin
     end;
 end;
 
-// place_copper: copper_spec_file, the spec pcb_layout.py wrote
+// place_copper: copper_spec_file, the spec pcb_layout.py wrote; non_copper
+// 'true' lets tracks, arcs, fills and regions lie on the Keep-Out Layer or a
+// mechanical layer
 function ExecutePlaceCopper(RequestData: TStringList): String;
 var
     i : Integer;
@@ -1647,7 +1651,7 @@ begin
         Result := 'ERROR: place_copper needs copper_spec_file';
         Exit;
     end;
-    Result := PlaceCopper(SpecPath);
+    Result := PlaceCopper(SpecPath, RequestText(RequestData, 'non_copper', 'false') = 'true');
 end;
 
 // get_unrouted_connections: unrouted_nets and unrouted_designators, each

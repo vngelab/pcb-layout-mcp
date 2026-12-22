@@ -22,6 +22,9 @@ so no number depends on the Windows decimal separator. Agents see mils:
 
 The layout returned by get_layout is exactly what place_copper takes, so a
 group's copper can be read and placed again, here or moved (see transform).
+The records do not change with place_copper's non_copper: the flag goes with
+the command, and Altium then also takes T, A, F and R records with no net on
+the Keep-Out Layer or a mechanical layer.
 """
 import math
 
