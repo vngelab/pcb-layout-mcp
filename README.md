@@ -1,7 +1,22 @@
-# Altium MCP Server
+# pcb-layout-mcp
 
-TLDR: Use Claude to control or ask questions about your Altium project.
+MCP server for Altium Designer: component placement, routing, copper, design rule checks and schematics.
+
+It lets an MCP client, such as Claude Desktop or Claude Code, read and change the board and the schematic open in Altium Designer.
+
 This is a Model Context Protocol (MCP) server that provides an interface to interact with Altium Designer through Python. The server allows for querying and manipulation of PCB designs programmatically.
+
+## Based on altium-mcp
+
+This project is based on [coffeenmusic/altium-mcp](https://github.com/coffeenmusic/altium-mcp) v0.8.1, released under the MIT license. What is different here:
+
+- `place_components`, `set_component_position` and `move_components` can check where a part is before moving it. Pass the position you expect (`expect_x`/`expect_y`, or `expect_positions` for `move_components`), and if a part has been moved since you read it, nothing moves and the reply says where it is now.
+- `place_components` and `place_copper` take `dry_run`, which returns what would be placed and leaves the board unchanged. For `place_copper`, nets and layers are checked against the board only in a real call.
+- `get_pcb_rules`, `query_objects` and `objects_in_area` take `out_file`. The full result goes to that JSON file and the reply is a short summary.
+- `delete_pcb_objects`, `modify_pcb_objects` and `place_copper` take `non_copper` to work on tracks, arcs, fills and regions on the Keep-Out Layer and mechanical layers. `modify_pcb_objects` also takes `move_mils` to move the matched objects, copper included, by an offset.
+- With `non_copper`, objects that `place_copper` draws on the Keep-Out Layer are real keepouts, the same as Place > Keepout makes. So are objects that `modify_pcb_objects` moves there.
+- `which_rule` accepts a pair where one side matches several objects (up to 200) and takes the nearest one, so you can ask about a via against a copper pour made of several regions.
+- `place_copper` and `place_polygon_pour` close the outline of a polygon pour. Before, the outline of a selected pour could run to the board origin.
 
 ## Example commands
 - Run all output jobs
@@ -23,24 +38,35 @@ This is a Model Context Protocol (MCP) server that provides an interface to inte
 - Draw a schematic of an LED with a current-limiting resistor on a new sheet, using symbols from my library
 
 ## Videos
-- [RP2354B Symbol & Footprint w/ Claude](https://youtu.be/m8W89txJ2wY): tell Claude to build a symbol and footprint, and it handles the rest
-- [Can Opus 5.5 make a 6,545 pin symbol in Altium?](https://youtu.be/H8aqGX4gpH8): a symbol for the XCVP1902, made in Claude Code
-- [Can Opus 5.5 make difficult Altium footprints?](https://youtu.be/DOWtJsfCKPw): examples of Claude making difficult footprints
-
-More on the [altium-mcp YouTube channel](https://www.youtube.com/@altium-mcp), including the install walkthrough and videos for individual tools below.
+Demos and walkthroughs of individual tools are on the [altium-mcp YouTube channel](https://www.youtube.com/@altium-mcp) of the original project.
 
 ## Installing the MCP Server
-The easiest way to install is to use Claude Code, point it to this repo and ask it to install it for you. Or alternatively, see below.
 
-[Watch on YouTube](https://youtu.be/HKQMK-hluLs)
+There is no release or ready-made `.dxt` file yet, so the server runs from a clone of this repository.
 
-1. Make sure Claude has Python 3.10 to 3.14 installed: `drop down > File > Settings > Extensions > Advanced > Python`. If not, install Python and add it to PATH. Python 3.15 is untested (see [Bootstrap Venv](#bootstrap-venv-recommended)).
-2. Download the `altium-mcp.dxt` desktop extension file from [releases](https://github.com/coffeenmusic/altium-mcp/releases)
-3. In Claude Desktop on Windows: `drop down > File > Settings > Extensions > Advanced > Install Extension...` Select the .dxt file
+You need:
+- Windows with Altium Designer installed. If Altium is not running, the server starts it when a tool needs it.
+- Python 3.10 to 3.14, available as `python` on PATH. Python 3.15 is untested (see [Bootstrap Venv](#bootstrap-venv-recommended)).
 
-You shouldn't need to restart Claude and you should now see altium-mcp in the tool menu near the search bar.
+1. Clone the repository:
+   ```powershell
+   git clone https://github.com/vngelab/pcb-layout-mcp
+   ```
+2. Build the Python environment. This step is optional: without it, `start_server.py` does the same on its first launch, but a slow download can then run past the client's startup timeout.
+   ```powershell
+   python pcb-layout-mcp/start_server.py --build
+   ```
+   It creates a virtual environment in `%USERPROFILE%\.altium-mcp` and installs the dependencies there. Later launches reuse it.
 
-![altium-mcp in the tools menu](assets/extension.jpg)
+3. Add the server to your MCP client as a local (stdio) server with this command, using the full path to your clone:
+   ```
+   python C:/path/to/pcb-layout-mcp/start_server.py
+   ```
+
+In Claude Code, step 3 is `claude mcp add --transport stdio altium -- python C:/path/to/pcb-layout-mcp/start_server.py`.
+This adds the server to the current project only. Put `--scope user` before `altium` to have it in all your projects.
+
+For Claude Desktop, build your own `.dxt` as described in [Creating a new .dxt](#creating-a-new-dxt-for-developers), then select it in `File > Settings > Extensions > Advanced > Install Extension...`.
 
 ## Creating a new .dxt (For Developers)
 
@@ -96,7 +122,7 @@ Rename-Item altium-mcp.zip altium-mcp.dxt
 
 These are hard-won lessons from debugging DXT builds. Violating any of these will produce errors that are difficult to diagnose.
 
-1. **Do NOT use `os.execv()` in `start_server.py`.** The DXT installs to a path containing spaces (`Claude Extensions`). On Windows, `os.execv` splits the path at the space and fails. Use `sys.exit(subprocess.call([...]))` instead.
+1. **Do NOT use `os.execv()` in `start_server.py`.** Claude Desktop installs the DXT to a path containing spaces (`Claude Extensions`). On Windows, `os.execv` splits the path at the space and fails. Use `sys.exit(subprocess.call([...]))` instead.
 
 2. **Pin `mcp` to an exact version (now `==1.30.0`) and upgrade it deliberately.** An open range pulls in whatever is newest, and FastMCP has changed under the server before: 1.x dropped the `description` kwarg of `FastMCP.__init__()`, and in later 1.x releases a tool declared `-> str` sends its result a second time as `structuredContent` unless it is registered with `structured_output=False` (what `_tool()` in `main.py` does). mcp 2.x is not supported.
 
@@ -209,10 +235,10 @@ Library paths (`library_path`, `LIBRARY|`, `FPLIB|`) may contain commas and may 
 - `place_vias`: Add vias at positions in mils from the board origin, with a default size, net and layer span that each via can override (blind and buried vias too). Every net and layer is checked against the board first, by Altium's layer name or the stack's own ("Inner 1"), so a bad entry adds nothing, and all the vias are one undo step. Takes an optional `board_path`. Contributed by [SiboVG](https://github.com/SiboVG) ([PR #68](https://github.com/coffeenmusic/altium-mcp/pull/68)).
 - `place_polygon_pour`: Add a polygon pour from an outline of corners in mils on a signal layer, solid or hatched, with an optional net, and pour it. Takes an optional `board_path`. Contributed by [SiboVG](https://github.com/SiboVG) ([PR #69](https://github.com/coffeenmusic/altium-mcp/pull/69)).
 - `place_cutout`: Add a polygon pour cutout on one signal layer or all of them, or a board cutout, and repour the polygons it overlaps. Takes an optional `board_path`. Contributed by [SiboVG](https://github.com/SiboVG) ([PR #69](https://github.com/coffeenmusic/altium-mcp/pull/69)).
-- `delete_pcb_objects`, `modify_pcb_objects`: Rip up copper, or change its width, via size, net or layer: tracks, arcs, vias, polygon pours, copper regions, fills and pour cutouts picked by kind, net, layer and area, or a group's copper by `designators` (exactly what `get_layout` lists for the group). Only copper is touched - never pads, component primitives, keepouts or objects on other layers - and locked objects are left alone and listed unless `include_locked`. A filter must narrow the match. A via whose hole would not fit its diameter is left as it is. `dry_run` lists the matches; each edit is one undo step. Takes an optional `board_path`. Contributed by [SiboVG](https://github.com/SiboVG) ([PR #74](https://github.com/coffeenmusic/altium-mcp/pull/74)).
+- `delete_pcb_objects`, `modify_pcb_objects`: Rip up copper, or change its width, via size, net, layer or position: tracks, arcs, vias, polygon pours, copper regions, fills and pour cutouts picked by kind, net, layer and area, or a group's copper by `designators` (exactly what `get_layout` lists for the group). By default only copper is touched - never pads, component primitives, keepouts or objects on other layers. With `non_copper` the tools work on tracks, arcs, fills and regions of one `layer` (required) instead: the Keep-Out Layer, a mechanical layer, or the keepouts on a copper layer; copper, pads, text and component primitives are then never matched. Locked objects are left alone and listed unless `include_locked`. A filter must narrow the match. `move_mils` ([dx, dy], `modify_pcb_objects` only) moves tracks, arcs, fills, regions and vias; polygon pours and cutouts are never moved. A via whose hole would not fit its diameter is left as it is. `dry_run` lists the matches; each edit is one undo step. Takes an optional `board_path`. Contributed by [SiboVG](https://github.com/SiboVG) ([PR #74](https://github.com/coffeenmusic/altium-mcp/pull/74)).
 - `repour_polygons`, `get_pour_report`: Repour every polygon pour on a board, or those picked by name, net, layer or area, in pour order (where pours of different nets overlap, the order decides which gets the copper), as one undo step; and report what each pour poured (pieces, islands, slivers, no net, no copper). Shelved polygons stay shelved unless `include_shelved` is set. Takes an optional `board_path`. Contributed by [SiboVG](https://github.com/SiboVG) ([PR #71](https://github.com/coffeenmusic/altium-mcp/pull/71)).
 - `get_layout`: Read the layout of a group of components or of an area: each component's placement, lock and designator and comment text, and the copper around them - tracks, arcs, vias, fills, copper regions, pour cutouts and polygon pours with their full outline (arc edges included) and pour settings. For a group it lists the copper wholly inside its extent plus the copper of its own nets (nets with no pad on another part) wherever it runs. The result is exactly what `place_components` and `place_copper` take.
-- `place_copper`: Add copper in one undo step: tracks and arcs at any angle, vias, fills, copper regions, pour cutouts and polygon pours (arc edges, island and neck removal, pour order, pour over same net). Every net and layer is checked first, so a bad entry adds nothing; pours go in last and pour around the copper added with them. A `transform` (shift, rotate, mirror) and `rename_nets` place a layout read with `get_layout` somewhere else, e.g. to repeat a channel. `dry_run` adds nothing and does not go to Altium: it returns the copper that would be added, after the transform and renaming; nets and layers are checked against the board only by a real call.
+- `place_copper`: Add copper in one undo step: tracks and arcs at any angle, vias, fills, copper regions, pour cutouts and polygon pours (arc edges, island and neck removal, pour order, pour over same net). Every net and layer is checked first, so a bad entry adds nothing; pours go in last and pour around the copper added with them. A `transform` (shift, rotate, mirror) and `rename_nets` place a layout read with `get_layout` somewhere else, e.g. to repeat a channel. With `non_copper`, tracks, arcs, fills and regions without a net may also go on the Keep-Out Layer, where they become keepouts, or on an enabled mechanical layer; without it such an entry is refused. `dry_run` adds nothing and does not go to Altium: it returns the copper that would be added, after the transform and renaming; nets and layers are checked against the board only by a real call.
 - `fanout_pads`: Fan out pads - a short track from each pad to a via beside it, e.g. to take an IC's ground and power pads down to their planes. Each via goes outward from the component first, as close as the clearance allows; a pad big enough to hold the via (an exposed thermal pad) gets it in the middle. Widths come from the board's width rules (no wider than the pad), the gap from its clearance rules. Pads that already have copper on them are left alone.
 - `route_connections`: Route a group's unrouted connections automatically with a maze router: every segment 0, 45 or 90 degrees, keeping the clearance from other nets' copper on the layers allowed, and changing layer through a via where needed. Each net gets the preferred width of its width rule (its minimum where that finds no path) and the gap of its clearance rule. Wider nets go first, then shortest first; when a connection is walled in by earlier routes, the whole set is routed again with the failures first. Pours are not obstacles (repour afterwards). Everything goes in with one undo step, and the reply lists the routed and failed connections and what is still unrouted. Together with `delete_pcb_objects` (rip up a group's copper) this is the loop for routing a group from scratch: place, fan out, route, check, rip up and try again.
 
@@ -220,7 +246,7 @@ Library paths (`library_path`, `LIBRARY|`, `FPLIB|`) may contain commas and may 
 - `get_unrouted_connections`: The connections still to be routed (the ratsnest) for some components, some nets or the whole board, naming the pad at each end and saying whether both ends lie in the group's area. No DRC run and no 500-violation limit. Altium does not update the ratsnest after copper a script adds, so the nets are analyzed first.
 
   Tested by rebuilding a 6-layer board (390 parts, 2,122 tracks, 114 arcs, 463 vias, 123 pours) from a copy with its copper removed and its parts scattered: each of its 48 component groups was placed and routed in four calls (`get_layout` on the original, `place_components`, `place_copper`, `get_unrouted_connections`), about 7 minutes for all of them, and then the routing between groups. The result matched the original: every part, text, track, arc, via, cutout and pour, the same DRC result and no unrouted connections.
-- `query_objects`, `which_rule`: Find PCB objects with Altium's own query language (as the PCB Filter panel and rule scopes use it), returning kind, name, net, layer (generic, plus `layer_name`, the board's own name for it) and bounds; generic layer names in OnLayer() are translated to the board's. The engine has no X or Y, so `area` ([x1, y1, x2, y2] from the board origin, in `unit`: mil or mm) keeps the objects touching a box. Sizes are given with a unit and converted to the unit the engine reads (quoted text is sent as written), and a bad expression comes back as Altium's error instead of a dialog. The user's selection and applied filter are left alone: the engine is asked through a disabled design rule ("MCP query (temporary)") that carries the expression as its scope and is on the board only while the call runs, with the board's modified flag put back afterwards. The Filter panel's own process (`PCB:RunQuery`) is not used, because with script projects installed globally it made Altium create every form of those projects on each query and never free them: about 100 Windows USER objects a query, 300 to 400 per tool call, towards the 10,000 a process may hold. The rule costs none. As in the Filter panel, a polygon pour is matched when one of its poured regions is. A comparison Altium cannot make (`Name = 1`, or one without brackets) matches nothing, and the result says so in a note. `which_rule` gives the design rule the DRC applies to one object (width, hole size, routing via, mask expansion, plane connect) or between two (clearance, short circuit, hole to hole, silk, component clearance, polygon connect), with the distance and whether they pass it by Altium's own check (Rule.ActualCheck); `area_a` and `area_b` pick each object by position. `query_objects` takes an `out_file`: the whole result goes to that JSON file and the reply keeps only the counts and notes. Takes an optional `board_path`. Contributed by [SiboVG](https://github.com/SiboVG) ([PR #76](https://github.com/coffeenmusic/altium-mcp/pull/76), [PR #88](https://github.com/coffeenmusic/altium-mcp/pull/88)).
+- `query_objects`, `which_rule`: Find PCB objects with Altium's own query language (as the PCB Filter panel and rule scopes use it), returning kind, name, net, layer (generic, plus `layer_name`, the board's own name for it) and bounds; generic layer names in OnLayer() are translated to the board's. The engine has no X or Y, so `area` ([x1, y1, x2, y2] from the board origin, in `unit`: mil or mm) keeps the objects touching a box. Sizes are given with a unit and converted to the unit the engine reads (quoted text is sent as written), and a bad expression comes back as Altium's error instead of a dialog. The user's selection and applied filter are left alone: the engine is asked through a disabled design rule ("MCP query (temporary)") that carries the expression as its scope and is on the board only while the call runs, with the board's modified flag put back afterwards. The Filter panel's own process (`PCB:RunQuery`) is not used, because with script projects installed globally it made Altium create every form of those projects on each query and never free them: about 100 Windows USER objects a query, 300 to 400 per tool call, towards the 10,000 a process may hold. The rule costs none. As in the Filter panel, a polygon pour is matched when one of its poured regions is. A comparison Altium cannot make (`Name = 1`, or one without brackets) matches nothing, and the result says so in a note. `which_rule` gives the design rule the DRC applies to one object (width, hole size, routing via, mask expansion, plane connect) or between two (clearance, short circuit, hole to hole, silk, component clearance, polygon connect), with the distance and whether they pass it by Altium's own check (Rule.ActualCheck); `area_a` and `area_b` pick each object by position. When one side of a pair matches one object and the other several (up to 200), such as the regions of a copper pour, the nearest of them is taken and the reply says so. `query_objects` takes an `out_file`: the whole result goes to that JSON file and the reply keeps only the counts and notes. Takes an optional `board_path`. Contributed by [SiboVG](https://github.com/SiboVG) ([PR #76](https://github.com/coffeenmusic/altium-mcp/pull/76), [PR #88](https://github.com/coffeenmusic/altium-mcp/pull/88)).
 - `objects_in_area`: The board objects in a box (tracks, arcs, vias, pads, fills, regions, polygons, texts, components), filtered by layer, kind and net, with board-relative coordinates in mils or mm and a `ref` for each. Through vias and Multi Layer pads count as on every copper layer, a blind via on the layers it spans. Regions, tracks and polygon pours are matched by shape, so a board-sized pour is listed only where its copper reaches the box. `get_layout` reads a group's copper to edit and place again instead. `limit` counts after the filters, and `truncated` says when the list was cut. With `out_file` the objects go to that JSON file and the reply is only the counts (per kind). Takes an optional `board_path`. Contributed by [SiboVG](https://github.com/SiboVG) ([PR #86](https://github.com/coffeenmusic/altium-mcp/pull/86)).
 - `clearance`: The edge-to-edge gap between two objects (refs from `objects_in_area`, or pads as `U1-3`), with the clearance rule that applies and whether it is met. Takes an optional `board_path`. Contributed by [SiboVG](https://github.com/SiboVG) ([PR #86](https://github.com/coffeenmusic/altium-mcp/pull/86)).
 - `drag_copper`: Move a via or a track segment and keep it connected: track ends that meet it stretch along, and a via at a moved track end moves with its tracks on the other layers. Refused when a pad, an arc or copper of the same net joined partway along a moving track (a T-junction) would be left behind, or locked copper would move; `dry_run` shows what would move. Takes an optional `board_path`. Contributed by [SiboVG](https://github.com/SiboVG) ([PR #86](https://github.com/coffeenmusic/altium-mcp/pull/86)).
@@ -305,7 +331,9 @@ Files exchanged with the scripts are read and written the way Altium does: in th
 - Petar Perisin's Layer Panel Script: Used as reference for getting layers and changing layer visibility
 - Jeff Collins has an XIA_Release_Manager.pas script that taught me the art of the Output Job. See his post on the Altium Forums: https://forum.live.altium.com/#/posts/189423
 
-## Contributors
+## Upstream contributors
+These people contributed to altium-mcp, the project this one is based on.
+
 - [SiboVG](https://github.com/SiboVG) — the PCB editing and checking tools (`run_drc`, `create_pcb_rule`, `place_vias`, `place_polygon_pour`, `place_cutout`, `repour_polygons`, `get_pour_report`, `check_routing`, `route_track`), `check_schematic` and `edit_schematic`, and much of the server's reliability: sandbox runs that report Altium's errors and recover, commands kept in order across servers, finding Altium from the registry, log rotation, the `mcp` 1.30 upgrade and CI ([25 PRs](https://github.com/coffeenmusic/altium-mcp/pulls?q=is%3Apr+is%3Amerged+author%3ASiboVG))
 - [daescobarh](https://github.com/daescobarh) — project validation tools (`get_project_info`, `get_project_components`, `get_erc_violations`, `get_board_summary`, `get_component_primitives`, `get_outjob_settings`) and safer dialog dismissal ([PR #18](https://github.com/coffeenmusic/altium-mcp/pull/18))
 - [Glomma](https://github.com/Glomma) — `outjob_path` for the OutJob tools and PDF containers that really publish ([PR #28](https://github.com/coffeenmusic/altium-mcp/pull/28)), plus fixes to the bridge and the bootstrap venv ([PR #26](https://github.com/coffeenmusic/altium-mcp/pull/26), [PR #27](https://github.com/coffeenmusic/altium-mcp/pull/27))
@@ -319,26 +347,4 @@ Files exchanged with the scripts are read and written the way Altium does: in th
 Thanks also to everyone who has [reported issues](https://github.com/coffeenmusic/altium-mcp/issues?q=is%3Aissue), especially [RSO-KME](https://github.com/RSO-KME) for detailed testing reports.
 
 ## Disclaimer
-This is a third-party integration and not made by Altium. Made by [coffeenmusic](https://x.com/coffeenmusic)
-
-# TODO:
-- Change selection filter:
-  - `scripts-libraries\Scripts - PCB\FilterObjects\`
-  - `scripts-libraries\Scripts - SCH\SelectionFilter\`
-- Show/Hide Panels: `DXP/ReportPCBViews.pas`
-- Move cursor to position: IPCB_Board.XCursor, IPCB_Board.YCursor 
-- Add get schematic & pcb library path for footprint. 
-- log response time of each tool
-- Add go to schematic sheet
-- Go to sheet with component designator
-- Board.ChooseLocation(x, y, 'Test');
-- Zoom to selected objects:
-- Change Schematic Selection Filter: SelectionFilter.pas
-- How can I read through components from libraries in Components panel?
-
-TODO Tests:
-Need to add the following test units
-- `get_pcb_layers` 
-- `set_pcb_layer_visibility`
-- `layout_duplicator`
-- `get_screenshot`
+pcb-layout-mcp is an independent open-source project and is not affiliated with, or authorized, sponsored, or otherwise approved by Altium LLC. Altium and Altium Designer are trademarks or registered trademarks of Altium LLC or its affiliates in the U.S. and other countries.
