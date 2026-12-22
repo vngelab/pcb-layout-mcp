@@ -35,6 +35,7 @@ from altium_files import long_path, read_altium_text, spec_with_long_library, wr
 from exchange_lock import ExchangeLock
 from altium_install import find_altium_exe
 import routing
+import diff_pair
 import pcb_layout
 import screenshot_target
 import foreground_guard
@@ -6758,6 +6759,189 @@ async def route_path(ctx: Context, net: str, start, waypoints: list, layer: str 
 
 # A route adds copper: a timeout leaves its outcome unknown, so no blind retry
 MUTATING_COMMANDS.add("geometry.route")
+
+
+@_tool()
+async def route_diff_pair(ctx: Context, start: list, waypoints: list = None, end: list = None, layer: str = "",
+                          width: float = 0, gap: float = 0, start_exit: str = "", end_exit: str = "",
+                          corner_chamfer: float = 0, unit: str = "mil", check: bool = True,
+                          undo_on_violation: bool = False, dry_run: bool = False, board_path: str = "") -> str:
+    """
+    Route the two lines of a differential pair together, on one layer, from
+    two pads or vias along a common centre line, and check the new copper
+    against the board's rules.
+
+    Pads are usually further apart than the pair's gap. Each line runs
+    straight to the edge of its pad and turns there at 45 degrees towards
+    the other, both at the same height, until the pair is at its gap. From
+    there the lines stay at the gap through every corner, up to the same
+    entry at the end pads. Use this rather than two route_path calls or
+    place_copper for a pair.
+
+    Width and gap are the preferred ones of the differential pair routing
+    rule Altium applies to these nets on this layer, so on a board with
+    several (85, 90 and 100 ohm pairs) each pair gets its own; the reply
+    names the rule. Two lines under different rules are refused. Right angles are cut at 45
+    degrees. The lengths of both lines are returned; they are not matched
+    (no tuning is added). To change layer, place the pair's vias
+    (place_vias) and route each layer from or to them.
+
+    Args:
+        start (list): The two pads or vias the pair starts at, one for each
+            line: ["J1-3", "J1-4"], or refs from objects_in_area. Their nets
+            are the pair's nets.
+        waypoints (list): Points [x, y] of the pair's centre line, from the
+            board origin. The first lies ahead of the pads, in the direction
+            the pair leaves them. Optional when end is given.
+        end (list): The two pads or vias it ends at, in any order; empty
+            leaves both lines open at the last waypoint.
+        layer (str): The signal layer; default the start pads' layer (Top
+            Layer for through-hole pads and vias).
+        width, gap (float): Track width and gap in unit; 0 (default) takes
+            the rule's preferred value.
+        start_exit, end_exit (str): The side the pair leaves the pads on:
+            "left", "right", "up" or "down". Default: square to the line
+            through the two pads, towards the route.
+        corner_chamfer (float): Length cut off each leg of a right angle, in
+            unit; default three times width + gap.
+        unit (str): "mil" (default) or "mm".
+        check (bool): Check the new copper (default True), as route_path.
+        undo_on_violation (bool): Remove both lines again when the check
+            finds a violation other than a pour hit. Needs check.
+        dry_run (bool): Only plan: read the pads and the rule, return the
+            tracks, add nothing.
+        board_path (str): Full path of the .PcbDoc; default the focused board.
+
+    Returns:
+        str: JSON with layer, width, gap and the rule they came from; for
+             each line ("p" the first start pad's, "n" the second's) its net,
+             length and tracks; length_difference; start_converge and
+             end_converge (length of the 45 degree part at the pads); and the
+             violations as in route_path.
+    """
+    import pcb_geometry as geo
+
+    try:
+        k = geo.unit_factor(unit)
+        refs = []
+        for what, pads in (("start", start), ("end", end)):
+            if what == "end" and not pads:
+                continue
+            if not isinstance(pads, (list, tuple)) or len(pads) != 2:
+                raise ValueError(f"{what} is the pair's two pads, like ['J1-3', 'J1-4']")
+            for ref in pads:
+                ref = geo.locate_ref(ref)
+                if ref.startswith("component"):
+                    raise ValueError(f"{what} takes pads and vias, not a component")
+                if "~" in ref:
+                    raise ValueError("a ref cannot contain '~'")
+                refs.append(ref)
+        centre = []
+        for i, w in enumerate(waypoints or []):
+            if not isinstance(w, (list, tuple)) or len(w) != 2:
+                raise ValueError(f"waypoint {i + 1} must be a point [x, y] of the centre line")
+            centre.append((geo.to_coord(w[0], unit), geo.to_coord(w[1], unit)))
+        if not centre and not end:
+            raise ValueError("give waypoints, end or both")
+        if undo_on_violation and not check:
+            raise ValueError("undo_on_violation needs check: without the check nothing would be taken off")
+        sizes = [geo.to_coord(v, unit) for v in (width, gap, corner_chamfer)]
+        if min(sizes) < 0:
+            raise ValueError("width, gap and corner_chamfer cannot be negative")
+    except (AttributeError, TypeError, ValueError) as e:
+        return json.dumps({"success": False, "error": str(e)})
+
+    result, error = await _bridge_json("geometry", {"geometry": "pair", "refs": "~".join(refs), "layer": layer,
+                                                    "board_path": long_path(board_path)})
+    if error:
+        return json.dumps({"success": False, "error": error})
+    layer = result.get("layer", layer)
+    located = []
+    for ref, record in zip(refs, result.get("located", []) + [""] * len(refs)):
+        # kind|x|y|reached|x size|y size|rotation|layer|net
+        parts = record.split("|", 8)
+        if len(parts) < 9:
+            shown = "-".join(ref.split("|")[1:]) if ref.startswith("pad|") else ref
+            return json.dumps({"success": False, "error": f"not found on the board: {shown}"})
+        if parts[3] != "1":
+            return json.dumps({"success": False, "error": f"{ref} is on {parts[7]}, not on {layer}: the pair is routed "
+                                                          "on one layer, with vias placed first where it changes"})
+        if not parts[8]:
+            return json.dumps({"success": False, "error": f"{ref} has no net"})
+        located.append({"at": (int(parts[1]), int(parts[2])), "net": parts[8],
+                        "pad": (int(parts[4]), int(parts[5]), int(parts[6]) / 1000)})
+    nets = [located[0]["net"], located[1]["net"]]
+    if nets[0] == nets[1]:
+        return json.dumps({"success": False, "error": f"both start pads are on net {nets[0]}"})
+    if any("~" in n for n in nets):
+        return json.dumps({"success": False, "error": "a net name with '~' cannot be routed"})
+    if end:
+        if {located[2]["net"], located[3]["net"]} != set(nets):
+            return json.dumps({"success": False, "error": f"the end pads are on {located[2]['net']} and "
+                                                          f"{located[3]['net']}, the start pads on {nets[0]} and {nets[1]}"})
+        if located[2]["net"] != nets[0]:
+            located[2], located[3] = located[3], located[2]
+    # width|gap|name for each line: a board can have a rule for each impedance
+    rules = [r.split("|", 2) for r in result.get("rules", [])]
+    rule, w, g = "", sizes[0], sizes[1]
+    if not w or not g:
+        if len(rules) != 2 or not all(len(r) == 3 and int(r[0]) > 0 and int(r[1]) > 0 for r in rules):
+            return json.dumps({"success": False, "error": "no differential pair routing rule gives "
+                                                          f"{' and '.join(nets)} a width and a gap on {layer}: "
+                                                          "give width and gap"})
+        if rules[0] != rules[1]:
+            return json.dumps({"success": False, "error": f"the two lines fall under different rules on {layer}: "
+                                                          f"{nets[0]} under {rules[0][2]}, {nets[1]} under {rules[1][2]}. "
+                                                          "Correct the rules' scopes or the pair, or give width and gap"})
+        w, g, rule = w or int(rules[0][0]), g or int(rules[0][1]), rules[0][2]
+
+    def side(p, n, way):
+        return {"p": p["at"], "n": n["at"], "p_pad": p["pad"], "n_pad": n["pad"], "exit": str(way or "").lower()}
+
+    try:
+        plan = diff_pair.plan_pair(side(*located[:2], start_exit), centre,
+                                   side(*located[2:], end_exit) if end else None, w, g, sizes[2])
+    except diff_pair.PairError as e:
+        return json.dumps({"success": False, "error": str(e)})
+
+    def length(v):
+        return round(v / k, 4)
+
+    reply = {"success": True, "board_path": result.get("board_path"), "unit": unit, "layer": layer,
+             "width": length(w), "gap": length(g)}
+    if rule:
+        reply["rule"] = rule
+    for name, net in zip("pn", nets):
+        reply[name] = {"net": net, "length": length(plan[f"{name}_length"]),
+                       "tracks": [[length(v) for v in t] for t in plan[name]]}
+    reply["length_difference"] = length(plan["p_length"] - plan["n_length"])
+    reply["start_converge"] = length(plan["start_converge"])
+    if end:
+        reply["end_converge"] = length(plan["end_converge"])
+    if dry_run:
+        return json.dumps({**reply, "dry_run": True}, indent=1)
+    made, error = await _bridge_json("geometry", {
+        "geometry": "route", "net": nets[0],
+        "tracks": "~".join("|".join([layer] + [str(v) for v in t] + [net])
+                           for name, net in zip("pn", nets) for t in plan[name]),
+        "vias": "", "layers": layer, "width": str(w), "via_size": "0", "via_hole": "0",
+        "check": "true" if check else "false",
+        "undo_on_violation": "true" if undo_on_violation else "false", "board_path": long_path(board_path)})
+    if error:
+        return json.dumps({"success": False, "error": error})
+    origin = (made.get("origin_x", 0), made.get("origin_y", 0))
+    created = [geo.parse_object(r, origin, unit) for r in made.get("created", [])]
+    reply["refs"] = [o["ref"] for o in created if o]
+    reply["pairs_checked"] = made.get("pairs_checked")
+    reply["violations"], pour = geo.split_pour_violations(geo.describe_violations(made, unit))
+    if pour:
+        reply["pour_violations"] = pour
+        reply["pour_note"] = ("Against pour copper as last poured; repour_polygons, then "
+                              "check_objects_drc on the new copper.")
+    if made.get("removed_again"):
+        reply.update({"success": False, "removed_again": True, "refs": [],
+                      "note": "The pair broke a rule and was taken off again (undo_on_violation)."})
+    return json.dumps(reply, indent=1)
 
 
 @_tool(read_only=True)

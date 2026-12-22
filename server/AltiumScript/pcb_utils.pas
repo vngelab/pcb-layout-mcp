@@ -8378,8 +8378,130 @@ begin
     end;
 end;
 
-// route: Tracks 'layer|x1|y1|x2|y2' and Vias 'x|y|layer|layer' per
-// '~'-separated item (internal units from the origin). Width, ViaSize,
+// pair: where route_diff_pair starts and stops, and what the board's rule
+// says. Refs ('~'-separated pads and vias), in order, as
+// kind|x|y|reached|x size|y size|rotation (1/1000 degree)|layer|net ('' when
+// not found), x and y from the origin. reached is 1 when the object is on
+// the layer the pair is routed on: LayerName, or with '' the layer of the
+// first surface-mount pad, or Top Layer. rules has one width|gap|name for
+// each of the first two objects' nets: the preferred values, on that layer,
+// of the differential pair rule Altium applies to a track of that net there
+// ('' when there is none). A board can have several such rules, one for each
+// impedance. As in net_rules, the rule is looked up for a probe track off
+// the board that is removed straight after.
+function GeoPair(Board: IPCB_Board; Refs, LayerName: String): String;
+var
+    List, Items, Rules, Props : TStringList;
+    Prim  : IPCB_Primitive;
+    Pad   : IPCB_Pad;
+    Via   : IPCB_Via;
+    Probe : IPCB_Track;
+    Rule  : IPCB_Rule;
+    i, L  : Integer;
+    Kind, Rec, RuleRec : String;
+    Reached : Boolean;
+begin
+    L := eNoLayer;
+    if LayerName <> '' then
+    begin
+        L := ResolveBoardLayer(Board, LayerName);
+        if (L = eNoLayer) or (L > eBottomLayer) then
+        begin
+            Result := 'ERROR: ' + LayerName + ' is not a signal layer of this board';
+            Exit;
+        end;
+    end;
+    List := TStringList.Create;
+    Items := TStringList.Create;
+    Rules := TStringList.Create;
+    Props := TStringList.Create;
+    try
+        List.Text := StringReplace(Refs, '~', #13#10, REPLACEALL);
+        if L = eNoLayer then
+        begin
+            for i := 0 to List.Count - 1 do
+            begin
+                Prim := GeoFind(Board, Trim(List[i]));
+                if (Prim <> nil) and (L = eNoLayer) then
+                    if (Prim.ObjectId = ePadObject) and (Prim.Layer <> eMultiLayer) then L := Prim.Layer;
+            end;
+            if L = eNoLayer then L := eTopLayer;
+        end;
+        for i := 0 to List.Count - 1 do
+        begin
+            Rec := '';
+            Kind := GetFieldFromPipeString(Trim(List[i]), 0);
+            Prim := nil;
+            if (Kind = 'pad') or (Kind = 'via') then Prim := GeoFind(Board, Trim(List[i]));
+            if Prim <> nil then
+            begin
+                if Prim.ObjectId = ePadObject then
+                begin
+                    Pad := Prim;
+                    Reached := (Pad.Layer = eMultiLayer) or (Pad.Layer = L);
+                    Rec := 'pad|' + IntToStr(Pad.x - Board.XOrigin) + '|' + IntToStr(Pad.y - Board.YOrigin) + '|' +
+                           GeoFlag(Reached) + '|' + IntToStr(Pad.TopXSize) + '|' + IntToStr(Pad.TopYSize) + '|' +
+                           IntToStr(Round(Pad.Rotation * 1000)) + '|' + Layer2String(Pad.Layer) + '|' + GeoNet(Prim);
+                end
+                else
+                begin
+                    Via := Prim;
+                    Reached := Pos('|' + IntToStr(L) + '|', GeoViaLayers(Board, Prim)) > 0;
+                    Rec := 'via|' + IntToStr(Via.x - Board.XOrigin) + '|' + IntToStr(Via.y - Board.YOrigin) + '|' +
+                           GeoFlag(Reached) + '|' + IntToStr(Via.Size) + '|' + IntToStr(Via.Size) + '|0|' +
+                           Layer2String(Via.LowLayer) + ' to ' + Layer2String(Via.HighLayer) + '|' + GeoNet(Prim);
+                end;
+                if (i < 2) and (Prim.Net <> nil) then
+                begin
+                    RuleRec := '';
+                    Probe := PCBServer.PCBObjectFactory(eTrackObject, eNoDimension, eCreate_Default);
+                    Probe.Layer := L;
+                    Probe.Width := 10000;
+                    Probe.Net := Prim.Net;
+                    Probe.x1 := Board.XOrigin - 900000000;
+                    Probe.y1 := Board.YOrigin - 899000000;
+                    Probe.x2 := Board.XOrigin - 899000000;
+                    Probe.y2 := Board.YOrigin - 899000000;
+                    Board.AddPCBObject(Probe);
+                    try
+                        Rule := Board.FindDominantRuleForObject(Probe, eRule_DifferentialPairsRouting);
+                        if Rule <> nil then
+                            RuleRec := IntToStr(Rule.PreferedWidth[L]) + '|' + IntToStr(Rule.PreferedGap[L]) + '|' + Rule.Name;
+                    finally
+                        Board.RemovePCBObject(Probe);
+                    end;
+                    Rules.Add('"' + JSONEscapeString(RuleRec) + '"');
+                end;
+            end;
+            Items.Add('"' + JSONEscapeString(Rec) + '"');
+        end;
+        AddJSONProperty(Props, 'board_path', Board.FileName);
+        AddJSONProperty(Props, 'layer', Layer2String(L));
+        Props.Add(BuildJSONArray(Rules, 'rules'));
+        Props.Add(BuildJSONArray(Items, 'located'));
+        Result := BuildJSONObject(Props);
+    finally
+        List.Free;
+        Items.Free;
+        Rules.Free;
+        Props.Free;
+    end;
+end;
+
+// The net of a track record: its sixth field (route_diff_pair routes two
+// nets in one step), or MainNet when it has none; nil when there is no such net
+function GeoRecordNet(Board: IPCB_Board; Rec: String; MainNet: IPCB_Net): IPCB_Net;
+var
+    Name : String;
+begin
+    Name := Trim(GeoFieldsFrom(Rec, 5));
+    if Name = '' then Result := MainNet
+    else Result := FindBoardNet(Board, Name);
+end;
+
+// route: Tracks 'layer|x1|y1|x2|y2' (and '|net' when it is not NetName) and
+// Vias 'x|y|layer|layer' per '~'-separated item (internal units from the
+// origin). Width, ViaSize,
 // ViaHole 0: from the rules. The net and every layer are checked before
 // anything is added, so a bad item adds nothing. With Undo, a route that
 // breaks a rule (other than against pour copper) is taken off again before
@@ -8388,7 +8510,7 @@ end;
 function GeoRoute(Board: IPCB_Board; NetName, Tracks, Vias, Layers: String; Width, ViaSize, ViaHole: Integer;
                   Check, Undo: Boolean): String;
 var
-    Net    : IPCB_Net;
+    Net, TrackNet, OtherNet : IPCB_Net;
     TrackList, ViaList, LayerList, Items, Made, Props : TStringList;
     Created : TInterfaceList;
     Track  : IPCB_Track;
@@ -8433,6 +8555,8 @@ begin
                 L := ResolveBoardLayer(Board, GetFieldFromPipeString(TrackList[i], 0));
                 if (L = eNoLayer) or (L > eBottomLayer) then
                     Bad := GetFieldFromPipeString(TrackList[i], 0) + ' is not a signal layer of this board';
+                if GeoRecordNet(Board, TrackList[i], Net) = nil then
+                    Bad := 'no net ' + GeoFieldsFrom(TrackList[i], 5) + ' on the board';
             end;
         for i := 0 to ViaList.Count - 1 do
             if Trim(ViaList[i]) <> '' then
@@ -8454,19 +8578,22 @@ begin
         Pairs := 0;
         Hard := 0;
         Removed := False;
+        OtherNet := nil;
         // PostProcess must run whatever happens, or Altium's undo stays broken
         PCBServer.PreProcess;
         try
             for i := 0 to TrackList.Count - 1 do
             begin
                 if Trim(TrackList[i]) = '' then Continue;
+                TrackNet := GeoRecordNet(Board, TrackList[i], Net);
+                if TrackNet.Name <> Net.Name then OtherNet := TrackNet;
                 Track := PCBServer.PCBObjectFactory(eTrackObject, eNoDimension, eCreate_Default);
                 Track.x1 := Board.XOrigin + StrToInt(GetFieldFromPipeString(TrackList[i], 1));
                 Track.y1 := Board.YOrigin + StrToInt(GetFieldFromPipeString(TrackList[i], 2));
                 Track.x2 := Board.XOrigin + StrToInt(GetFieldFromPipeString(TrackList[i], 3));
                 Track.y2 := Board.YOrigin + StrToInt(GetFieldFromPipeString(TrackList[i], 4));
                 Track.Layer := ResolveBoardLayer(Board, GetFieldFromPipeString(TrackList[i], 0));
-                Track.Net := Net;
+                Track.Net := TrackNet;
                 if Width > 0 then Track.Width := Width else Track.Width := MilsToCoord(10);
                 Board.AddPCBObject(Track);
                 PCBServer.SendMessageToRobots(Board.I_ObjectAddress, c_Broadcast, PCBM_BoardRegisteration, Track.I_ObjectAddress);
@@ -8537,6 +8664,7 @@ begin
         // Bring the ratsnest up to date on the net, as place_copper does, or
         // the lines the route now connects stay drawn
         Board.AnalyzeNet(Net);
+        if OtherNet <> nil then Board.AnalyzeNet(OtherNet);
         Board.ViewManager_FullUpdate;
         AddJSONProperty(Props, 'board_path', Board.FileName);
         AddJSONInteger(Props, 'origin_x', Board.XOrigin);
@@ -8558,7 +8686,7 @@ begin
 end;
 
 // geometry requests: "geometry" names the command (area, outline, clearance,
-// check, drag)
+// locate, pair, route, check, drag)
 function ExecuteGeometry(RequestData: TStringList): String;
 var
     Board : IPCB_Board;
@@ -8587,6 +8715,8 @@ begin
         Result := GeoClearance(Board, RequestText(RequestData, 'a', ''), RequestText(RequestData, 'b', ''))
     else if Cmd = 'locate' then
         Result := GeoLocate(Board, RequestText(RequestData, 'refs', ''))
+    else if Cmd = 'pair' then
+        Result := GeoPair(Board, RequestText(RequestData, 'refs', ''), RequestText(RequestData, 'layer', ''))
     else if Cmd = 'route' then
         Result := GeoRoute(Board, RequestText(RequestData, 'net', ''), RequestText(RequestData, 'tracks', ''),
                            RequestText(RequestData, 'vias', ''), RequestText(RequestData, 'layers', ''),

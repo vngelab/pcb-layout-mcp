@@ -216,6 +216,10 @@
       "description": "Add a track through waypoints with every segment exactly 0, 45 or 90 degrees"
     },
     {
+      "name": "route_diff_pair",
+      "description": "Route both lines of a differential pair along one centre line, converging at 45 degrees from the pads to the rule's gap, checked against the rules"
+    },
+    {
       "name": "route_path",
       "description": "Route a net through waypoints at 0/45/90 degrees, changing layer with vias, in one undo step and checked against the rules"
     },

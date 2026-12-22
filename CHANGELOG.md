@@ -5,6 +5,7 @@
 Based on upstream altium-mcp v0.8.1.
 
 - The project is renamed to pcb-layout-mcp, and version numbering starts at 0.1.0.
+- `route_diff_pair` is new. It routes both lines of a differential pair along one centre line: they leave the pads straight, turn at 45 degrees at the pad edge until they are at the pair's gap, and stay at that gap through the corners. Width and gap come from the differential pair rule for those nets and that layer.
 - `place_components`, `set_component_position` and `move_components` can check where a part is before moving it. Pass the position you expect (`expect_x`/`expect_y`, or `expect_positions` for `move_components`), and if a part has been moved since you read it, nothing moves and the reply says where it is now.
 - `place_components` and `place_copper` take `dry_run`, which returns what would be placed and leaves the board unchanged. For `place_copper`, nets and layers are checked against the board only in a real call.
 - `get_pcb_rules`, `query_objects` and `objects_in_area` take `out_file`. The full result goes to that JSON file and the reply is a short summary.

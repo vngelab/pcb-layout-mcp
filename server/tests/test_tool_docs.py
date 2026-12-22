@@ -17,7 +17,7 @@ import main  # noqa: E402
 ROOT = os.path.join(SERVER, "..")
 READ_ONLY = ("get_screenshot", "objects_in_area", "clearance", "render_pcb", "render_sheet",
              "check_objects_drc")
-CHANGING = ("drag_copper", "route_path")
+CHANGING = ("drag_copper", "route_path", "route_diff_pair")
 
 
 class ToolDocsTest(unittest.TestCase):
@@ -44,7 +44,7 @@ class ToolDocsTest(unittest.TestCase):
     def test_only_a_drag_is_a_geometry_change(self):
         # a timed-out objects_in_area must not be reported as changing the design
         self.assertTrue(main._is_mutating("geometry", {"geometry": "drag"}))
-        for op in ("area", "clearance"):
+        for op in ("area", "clearance", "pair"):
             self.assertFalse(main._is_mutating("geometry", {"geometry": op}), op)
         self.assertFalse(main._is_mutating("geometry", {}))
         self.assertTrue(main._is_mutating("place_copper", {}))
