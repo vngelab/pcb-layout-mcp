@@ -6761,11 +6761,175 @@ async def route_path(ctx: Context, net: str, start, waypoints: list, layer: str 
 MUTATING_COMMANDS.add("geometry.route")
 
 
+def _pair_tolerance(records: list) -> tuple:
+    """The tolerance for the two lines of a pair from GeoPair's matched
+    records, tolerance|within|delay|name for each line, and where it comes
+    from. 0 when no rule gives one."""
+    if len(records) != 2 or "unread" in records:
+        return 0, "0: the board's matched lengths rule could not be read. Give tolerance to set it"
+    found, others = [], []
+    for record in records:
+        parts = record.split("|", 3)
+        if len(parts) < 4:
+            continue
+        name = parts[3]
+        if parts[1] != "1":
+            others.append(f"rule {name} compares pairs or nets with each other, not the two lines of a pair")
+        elif parts[2] == "1":
+            others.append(f"rule {name} gives its tolerance as a delay, not as a length")
+        else:
+            found.append((int(parts[0]), name))
+    if len(found) == 1 and not others:
+        others.append(f"rule {found[0][1]} applies to only one of the two lines")
+    if len(found) == 2:
+        tolerance, name = min(found)
+        return tolerance, f"rule {name}"
+    if others:
+        return 0, f"0: {others[0]}. Give tolerance to set it"
+    return 0, "0: no matched lengths rule applies to these nets"
+
+
+def _pair_tuning(tuning: dict, length, tolerance: int, source: str, width: int) -> dict:
+    """plan_pair's account of the matched lengths for the reply."""
+    reply = {"loops": tuning["loops"], "line": tuning["line"], "tolerance": length(tolerance),
+             "tolerance_from": source, "difference_before": length(tuning["difference_before"])}
+    if tuning["loops"]:
+        for key in ("height", "added", "length_before", "distance"):
+            reply[key] = length(tuning[key])
+        for key in ("from", "to", "mismatch_at"):
+            reply[key] = [length(v) for v in tuning[key]]
+        if tuning["short_sides"]:
+            usual = length(diff_pair.LOOP_SIDE * width / math.sqrt(2))
+            reply["note"] = (f"The sides of the loops are shorter than 1.5 track widths, which takes a height of {usual}. "
+                             "A larger tune_height gives fewer, higher loops.")
+        return reply
+    reply["note"] = {
+        "equal": "Both lines are the same length to 0.1 mil: no loops added.",
+        "tolerance": "The lengths differ by no more than the tolerance: no loops added.",
+        "small": f"The lengths differ by less than the smallest loop adds ({length(tuning.get('least', 0))}): no loops "
+                 f"added. A tune_height under {length(tuning.get('least_height', 0))} allows smaller "
+                 "loops."}[tuning["reason"]]
+    return reply
+
+
+# How far a width change stays inside the rigid part of a board: 1.27 mm (50 mil), in coords
+STACK_BORDER_CLEAR = 500000
+
+
+def _width_changes(given: list, unit: str) -> list:
+    """route_diff_pair's width_changes for plan_pair; width and gap are 0
+    where they are not given. Raises ValueError."""
+    import pcb_geometry as geo
+
+    changes = []
+    if not isinstance(given, (list, tuple)):
+        raise ValueError("width_changes is a list of {\"at\": [x, y], \"width\", \"gap\", \"length\"}")
+    for i, change in enumerate(given, 1):
+        if not isinstance(change, dict) or not isinstance(change.get("at"), (list, tuple)) or len(change["at"]) != 2:
+            raise ValueError(f"width change {i} must be {{\"at\": [x, y], \"width\", \"gap\", \"length\"}}")
+        unknown = set(change) - {"at", "width", "gap", "length"}
+        if unknown:
+            raise ValueError(f"width change {i} has no '{sorted(unknown)[0]}': it takes at, width, gap and length")
+        sizes = {key: geo.to_coord(change.get(key) or 0, unit) for key in ("width", "gap", "length")}
+        if min(sizes.values()) < 0:
+            raise ValueError(f"width change {i}: width, gap and length cannot be negative")
+        sizes["length"] = sizes["length"] or geo.to_coord(0.5, "mm")
+        changes.append({"at": tuple(geo.to_coord(v, unit) for v in change["at"]), **sizes})
+    return changes
+
+
+def _stack_limits(records: list) -> dict:
+    """What the pair's rule allows on each layer stack, from GeoStacks' limits,
+    stack|least width|preferred|greatest|least gap|preferred|greatest|rule for
+    each of the two nets: {stack: {"width", "gap": the three, "rule"}}, without
+    the stacks where it was not read or the nets are under different rules."""
+    found = {}
+    for record in records:
+        parts = record.split("|", 7)
+        try:
+            sizes = [int(v) for v in parts[1:7]]
+        except ValueError:
+            sizes = []
+        limits = {"width": sizes[:3], "gap": sizes[3:], "rule": parts[7]} if len(parts) == 8 and len(sizes) == 6 else None
+        found.setdefault(parts[0], []).append(limits)
+    return {stack: limits[0] for stack, limits in found.items() if limits[0] and all(v == limits[0] for v in limits)}
+
+
+async def _pair_stacks(plan: dict, layer: str, nets: list, board_path: str) -> tuple:
+    """The layer stacks around each width change of a plan: for each its
+    stack_border with "along" as in the plan and all "areas", (place, (stack,
+    name)); then _stack_limits; and why nothing was read, or ''."""
+    samples = [diff_pair.stack_samples(plan, change) for change in plan["width_changes"]]
+    result, error = await _bridge_json("geometry", {
+        "geometry": "stacks", "points": "~".join(f"{x}|{y}" for sample in samples for _, (x, y) in sample),
+        "layer": layer, "nets": "~".join(nets), "board_path": board_path})
+    result = result or {}
+    # stack|name, '' for no area there, or unread
+    areas = [tuple(record.split("|", 1)) if "|" in record else None for record in result.get("areas", [])]
+    borders, first = [], 0
+    for change, sample in zip(plan["width_changes"], samples):
+        own = (areas[first:first + len(sample)] + [None] * len(sample))[:len(sample)]
+        first += len(sample)
+        places = [at for at, _ in sample]
+        borders.append({**diff_pair.stack_border(change, places, own), "along": change["along"],
+                        "areas": list(zip(places, own))})
+    return borders, _stack_limits(result.get("limits", [])), error or ""
+
+
+def _pair_changes(plan: dict, borders: list, limits: dict, error: str, from_rule: dict, length) -> list:
+    """The width changes of a plan for the reply. from_rule has the rule that
+    gave the width, by the index of the change."""
+    reply = []
+    # Between which places the pair has each of its sizes
+    ends = [-math.inf] + [at for border in borders for at in border["along"]] + [math.inf]
+    for i, (change, border) in enumerate(zip(plan["width_changes"], borders)):
+        notes, distance = [], border["distance"] if border["read"] else None
+        shown = [area[1] or area[0] if area else None for area in (border["before"], border["after"])]
+        entry = {"from": [length(v) for v in change["from"]], "to": [length(v) for v in change["to"]],
+                 "length": length(math.dist(change["from"], change["to"])), "width": [length(v) for v in change["width"]],
+                 "gap": [length(v) for v in change["gap"]],
+                 "border_distance": None if distance is None else length(distance),
+                 "area_before": shown[0], "area_after": shown[1]}
+        if i in from_rule:
+            entry["rule"] = from_rule[i]
+        if not border["read"]:
+            notes.append("The board's areas could not be read here, so the distance to the border between the layer "
+                         "stacks is not known" + (f": {error}" if error else "."))
+        elif distance is None:
+            notes.append("The layer stack stays the same for 5 mm to both sides along the pair, or up to its ends.")
+        elif not distance:
+            notes.append(f"The border between {shown[0]} and {shown[1]} is inside this width change. Move it into the "
+                         "rigid part, 1.27 mm (50 mil) or more from the border.")
+        elif distance < STACK_BORDER_CLEAR:
+            notes.append(f"Only {length(distance)} from the border between {shown[0]} and {shown[1]}: keep 1.27 mm "
+                         "(50 mil) or more, inside the rigid part.")
+        # What the rule allows for the pair as it is before the taper, and after it
+        for side, sizes in enumerate(zip(change["width"], change["gap"])):
+            first, last = ends[2 * (i + side):2 * (i + side) + 2]
+            seen = [area for at, area in border["areas"] if area and first <= at <= last]
+            for stack, name in dict.fromkeys(seen):
+                for what, size in zip(("width", "gap"), sizes):
+                    if stack not in limits:
+                        continue
+                    least, _, most = limits[stack][what]
+                    if 0 < least <= most and not least <= size <= most:
+                        notes.append(f"The {what} {'after' if side else 'before'} it, {length(size)}, is outside the "
+                                     f"{length(least)} to {length(most)} that rule {limits[stack]['rule']} allows in "
+                                     f"{name or stack}: Altium will mark that part of the pair as a violation.")
+        if notes:
+            entry["notes"] = notes
+        reply.append(entry)
+    return reply
+
+
 @_tool()
 async def route_diff_pair(ctx: Context, start: list, waypoints: list = None, end: list = None, layer: str = "",
                           width: float = 0, gap: float = 0, start_exit: str = "", end_exit: str = "",
-                          corner_chamfer: float = 0, unit: str = "mil", check: bool = True,
-                          undo_on_violation: bool = False, dry_run: bool = False, board_path: str = "") -> str:
+                          corner_chamfer: float = 0, corner_radius: float = 0, match_lengths: bool = False,
+                          tolerance: float = 0, tune_height: float = 0, tune_at: list = None,
+                          width_changes: list = None, unit: str = "mil",
+                          check: bool = True, undo_on_violation: bool = False, dry_run: bool = False,
+                          board_path: str = "") -> str:
     """
     Route the two lines of a differential pair together, on one layer, from
     two pads or vias along a common centre line, and check the new copper
@@ -6784,9 +6948,24 @@ async def route_diff_pair(ctx: Context, start: list, waypoints: list = None, end
     rule Altium applies to these nets on this layer, so on a board with
     several (85, 90 and 100 ohm pairs) each pair gets its own; the reply
     names the rule. Two lines under different rules are refused. Right angles are cut at 45
-    degrees. The lengths of both lines are returned; they are not matched
-    (no tuning is added). To change layer, place the pair's vias
-    (place_vias) and route each layer from or to them.
+    degrees; with corner_radius every corner is an arc instead, as on
+    flexible boards. To change layer, place the pair's vias (place_vias) and
+    route each layer from or to them.
+
+    The lengths of both lines are returned, and match_lengths makes them
+    equal: the shorter line gets loops next to the place where the lengths
+    part (the pads at one end, or a corner), on the side away from the other
+    line, so the gap never gets smaller. The copper on both sides of a loop
+    is at least 4 track widths apart, and so are the loops and the rest of
+    the pair. Pads, tracks and pours of other nets are not looked at when the
+    loops are planned; the check afterwards reports them. Each call matches
+    its own layer and stretch.
+
+    On a rigid-flex board the same impedance takes another track width in the
+    flexible part than in the rigid one. width_changes changes it along the
+    way in a short taper. Put the taper in the rigid part, 1.27 mm (50 mil)
+    or more from the border: the copper bends at the border, and a change of
+    width there is where it breaks.
 
     Args:
         start (list): The two pads or vias the pair starts at, one for each
@@ -6808,6 +6987,52 @@ async def route_diff_pair(ctx: Context, start: list, waypoints: list = None, end
             through the two pads, towards the route.
         corner_chamfer (float): Length cut off each leg of a right angle, in
             unit; default three times width + gap.
+        corner_radius (float): Radius of the pair's centre line in its
+            corners, in unit; 0 (default) leaves the corners straight. Both
+            lines turn about the same point, so the gap stays the same round
+            the corner. At the pads each line gets the largest radius that
+            fits, up to this one, and is at the gap up to one arc later than
+            without; a step too short for an arc of half the width keeps
+            its sharp corners. Refused when a corner of the pair has no
+            room for the radius. Not together with corner_chamfer. The loops
+            of match_lengths get arcs up to this radius too.
+        match_lengths (bool): Lengthen the shorter line until both are equal
+            to 0.1 mil. Default False. The loops lie within 15 mm of line
+            from where the lengths part; when there is no room for them the
+            pair is not routed, and the error says how much length is missing
+            and which tune_height would fit.
+        tolerance (float): No loops are added when the lengths differ by no
+            more than this, in unit. 0 (default) takes the tolerance of the
+            board's matched lengths rule for these nets when it compares the
+            two lines of a pair, and otherwise always matches.
+        tune_height (float): The greatest height of a loop, in unit. As few
+            loops as possible are used, all of the same height, which may be
+            up to 1% over this when that saves a loop. 0 (default) uses the
+            lowest loops whose 45 degree sides are at least 1.5 track widths
+            long (a height of 1.06 widths or a little more), and where there
+            is no room for them fewer ones, up to twice as high. Low loops
+            disturb the impedance less, high ones take less length. A
+            difference smaller than one such loop adds is left as it is; a
+            lower tune_height, with shorter sides, matches that too.
+        tune_at (list): A point [x, y] where the loops should be: they go on
+            the straight part nearest to it, as near to it as possible,
+            however far that is from where the lengths part.
+        width_changes (list): Places where the pair goes on with another
+            width, in order from the start pads, each {"at": [x, y], "width",
+            "gap", "length"} in unit. at is the middle of the taper; it is
+            moved onto the centre line, and refused when it is further from
+            it than width + gap. width and gap are those from there on:
+            without gap the pair keeps the one it has, without width it gets
+            the preferred one its rule has for the layer stack behind the
+            nearest border (refused when that cannot be read). length is that
+            of the taper, default 0.5 mm. Both lines change at the same place
+            in 10 steps, each as wide as the middle of its step, with the gap
+            kept and the centre line where it was; a bit of the thinner line
+            next to it, a tenth of the length, moves over to meet it. All of
+            that has to fit on one straight part, clear of corners and pads.
+            Corners, loops (never on a taper) and the end pads take the width
+            and gap the pair has there; width and gap above are those at the
+            start pads.
         unit (str): "mil" (default) or "mm".
         check (bool): Check the new copper (default True), as route_path.
         undo_on_violation (bool): Remove both lines again when the check
@@ -6819,9 +7044,28 @@ async def route_diff_pair(ctx: Context, start: list, waypoints: list = None, end
     Returns:
         str: JSON with layer, width, gap and the rule they came from; for
              each line ("p" the first start pad's, "n" the second's) its net,
-             length and tracks; length_difference; start_converge and
-             end_converge (length of the 45 degree part at the pads); and the
-             violations as in route_path.
+             length, tracks and, with corner_radius, arcs (center, radius,
+             start_angle, end_angle, width, as place_copper takes them;
+             counter-clockwise); length_difference (P less N, with the loops
+             in it); start_converge and end_converge (length of the 45 degree
+             part at the pads); and the violations as in route_path. With
+             match_lengths also tuning: loops (how many, 0 with a note when
+             none were needed), line (the shorter one), tolerance and where it
+             came from, difference_before; and with loops their height, from
+             and to (points where the first starts and the last ends), added,
+             length_before, mismatch_at (where the lengths part) and distance
+             (along the line, from there to the far end of the loops), and a
+             note when their sides are shorter than 1.5 widths. With
+             width_changes the tracks are {width, start, end}, as place_copper
+             takes them, and width_changes lists each taper: from, to and
+             length; width and gap, each [before, after]; border_distance
+             (along the pair from the nearer end of the taper to where the
+             board's layer stack changes, to 0.05 mm; 0 when that is in the
+             taper, null when it is not within 5 mm or was not read);
+             area_before and area_after (the board areas on both sides of
+             that border, without one the area of the taper); rule when it gave the width; and notes: border
+             nearer than 1.27 mm, not found or not read, a width or gap
+             outside what the rule allows in one of the areas.
     """
     import pcb_geometry as geo
 
@@ -6849,14 +7093,27 @@ async def route_diff_pair(ctx: Context, start: list, waypoints: list = None, end
             raise ValueError("give waypoints, end or both")
         if undo_on_violation and not check:
             raise ValueError("undo_on_violation needs check: without the check nothing would be taken off")
-        sizes = [geo.to_coord(v, unit) for v in (width, gap, corner_chamfer)]
+        sizes = [geo.to_coord(v, unit) for v in (width, gap, corner_chamfer, corner_radius)]
         if min(sizes) < 0:
-            raise ValueError("width, gap and corner_chamfer cannot be negative")
+            raise ValueError("width, gap, corner_chamfer and corner_radius cannot be negative")
+        allowed, height = geo.to_coord(tolerance, unit), geo.to_coord(tune_height, unit)
+        if min(allowed, height) < 0:
+            raise ValueError("tolerance and tune_height cannot be negative")
+        if not match_lengths and (allowed or height or tune_at is not None):
+            raise ValueError("tolerance, tune_height and tune_at are for matching the lengths: set match_lengths=True")
+        loops_at = None
+        if tune_at is not None:
+            if not isinstance(tune_at, (list, tuple)) or len(tune_at) != 2:
+                raise ValueError("tune_at must be a point [x, y]")
+            loops_at = (geo.to_coord(tune_at[0], unit), geo.to_coord(tune_at[1], unit))
+        changes = _width_changes(width_changes or [], unit)
     except (AttributeError, TypeError, ValueError) as e:
         return json.dumps({"success": False, "error": str(e)})
 
+    # The matched lengths rule is only read when it is needed
+    from_rule = {"matched": "true"} if match_lengths and not allowed else {}
     result, error = await _bridge_json("geometry", {"geometry": "pair", "refs": "~".join(refs), "layer": layer,
-                                                    "board_path": long_path(board_path)})
+                                                    **from_rule, "board_path": long_path(board_path)})
     if error:
         return json.dumps({"success": False, "error": error})
     layer = result.get("layer", layer)
@@ -6899,17 +7156,50 @@ async def route_diff_pair(ctx: Context, start: list, waypoints: list = None, end
                                                           "Correct the rules' scopes or the pair, or give width and gap"})
         w, g, rule = w or int(rules[0][0]), g or int(rules[0][1]), rules[0][2]
 
+    def length(v):
+        return round(v / k, 4)
+
+    match, source = None, "the tolerance parameter"
+    if match_lengths:
+        if from_rule:
+            allowed, source = _pair_tolerance(result.get("matched", []))
+        match = {"tolerance": allowed, "height": height, "at": loops_at}
+
     def side(p, n, way):
         return {"p": p["at"], "n": n["at"], "p_pad": p["pad"], "n_pad": n["pad"], "exit": str(way or "").lower()}
 
+    def planned(match):
+        return diff_pair.plan_pair(side(*located[:2], start_exit), centre,
+                                   side(*located[2:], end_exit) if end else None, w, g, sizes[2], sizes[3], match,
+                                   changes)
+
     try:
-        plan = diff_pair.plan_pair(side(*located[:2], start_exit), centre,
-                                   side(*located[2:], end_exit) if end else None, w, g, sizes[2])
+        # Where the width comes from the rule, the layer stacks are looked up on the pair's way with the width kept
+        missing = [i for i, change in enumerate(changes) if not change["width"]]
+        for before, change in zip([{"width": w, "gap": g}] + changes, changes):
+            change["width"], change["gap"] = change["width"] or before["width"], change["gap"] or before["gap"]
+        stacks, widths_from = None, {}
+        if missing:
+            stacks = await _pair_stacks(planned(None), layer, nets, long_path(board_path))
+        for i, (before, change) in enumerate(zip([{"width": w, "gap": g}] + changes, changes)):
+            if i in missing:
+                border, limits = stacks[0][i], stacks[1]
+                area = border["after"] if border["read"] else None
+                if not area or area[0] not in limits or limits[area[0]]["width"][1] <= 0:
+                    why = stacks[2] or ("the board's area could not be read there" if not area else
+                                        f"no rule gives both lines one in {area[1] or area[0]}")
+                    raise diff_pair.PairError(f"width change {i + 1} has no width, and the one of the pair's rule for the "
+                                              f"layer stack it goes on in was not found: {why}. Give its width")
+                change["width"], widths_from[i] = limits[area[0]]["width"][1], limits[area[0]]["rule"]
+            if (change["width"], change["gap"]) == (before["width"], before["gap"]):
+                raise diff_pair.PairError(f"width change {i + 1} changes nothing: the pair already has a width of "
+                                          f"{length(change['width'])} and a gap of {length(change['gap'])} there"
+                                          + (f", and rule {widths_from[i]} keeps them" if i in widths_from else ""))
+        plan = planned(match)
+        if changes and not stacks:
+            stacks = await _pair_stacks(plan, layer, nets, long_path(board_path))
     except diff_pair.PairError as e:
         return json.dumps({"success": False, "error": str(e)})
-
-    def length(v):
-        return round(v / k, 4)
 
     reply = {"success": True, "board_path": result.get("board_path"), "unit": unit, "layer": layer,
              "width": length(w), "gap": length(g)}
@@ -6918,16 +7208,33 @@ async def route_diff_pair(ctx: Context, start: list, waypoints: list = None, end
     for name, net in zip("pn", nets):
         reply[name] = {"net": net, "length": length(plan[f"{name}_length"]),
                        "tracks": [[length(v) for v in t] for t in plan[name]]}
+        if changes:
+            reply[name]["tracks"] = [{"width": length(t["width"]), "start": [length(v) for v in t["from"]],
+                                      "end": [length(v) for v in t["to"]]}
+                                     for t in plan[f"{name}_pieces"] if t["kind"] == "track"]
+        arcs = [{"center": [length(v) for v in a["center"]], "radius": length(a["radius"]),
+                 "start_angle": a["start_angle"], "end_angle": a["end_angle"], "width": length(a["width"])}
+                for a in plan[f"{name}_pieces"] if a["kind"] == "arc"]
+        if arcs:
+            reply[name]["arcs"] = arcs
     reply["length_difference"] = length(plan["p_length"] - plan["n_length"])
     reply["start_converge"] = length(plan["start_converge"])
     if end:
         reply["end_converge"] = length(plan["end_converge"])
+    if match_lengths:
+        reply["tuning"] = _pair_tuning(plan["tuning"], length, allowed, source, plan["tuning"].get("width", w))
+    if changes:
+        reply["width_changes"] = _pair_changes(plan, *stacks, widths_from, length)
     if dry_run:
         return json.dumps({**reply, "dry_run": True}, indent=1)
+    if any(piece["kind"] != "track" or piece["width"] != w for name in "pn" for piece in plan[f"{name}_pieces"]):
+        copper = {"tracks": "", "pieces": "~".join(r for name, net in zip("pn", nets) for r in
+                                                   diff_pair.piece_records(plan[f"{name}_pieces"], layer, net))}
+    else:
+        copper = {"tracks": "~".join("|".join([layer] + [str(v) for v in t] + [net])
+                                     for name, net in zip("pn", nets) for t in plan[name])}
     made, error = await _bridge_json("geometry", {
-        "geometry": "route", "net": nets[0],
-        "tracks": "~".join("|".join([layer] + [str(v) for v in t] + [net])
-                           for name, net in zip("pn", nets) for t in plan[name]),
+        "geometry": "route", "net": nets[0], **copper,
         "vias": "", "layers": layer, "width": str(w), "via_size": "0", "via_hole": "0",
         "check": "true" if check else "false",
         "undo_on_violation": "true" if undo_on_violation else "false", "board_path": long_path(board_path)})

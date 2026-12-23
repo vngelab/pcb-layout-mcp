@@ -8444,17 +8444,21 @@ end;
 // ('' when there is none). A board can have several such rules, one for each
 // impedance. As in net_rules, the rule is looked up for a probe track off
 // the board that is removed straight after.
-function GeoPair(Board: IPCB_Board; Refs, LayerName: String): String;
+// With Matched, matched has one tolerance|within|delay|name for each of the
+// two nets, of the matched lengths rule Altium applies to that track: within
+// is 1 when the rule compares the two nets of a pair, delay 1 when its
+// tolerance is a time. '' when there is no rule, 'unread' when reading it failed.
+function GeoPair(Board: IPCB_Board; Refs, LayerName: String; Matched: Boolean): String;
 var
-    List, Items, Rules, Props : TStringList;
+    List, Items, Rules, Lengths, Props : TStringList;
     Prim  : IPCB_Primitive;
     Pad   : IPCB_Pad;
     Via   : IPCB_Via;
     Probe : IPCB_Track;
     Rule  : IPCB_Rule;
     i, L  : Integer;
-    Kind, Rec, RuleRec : String;
-    Reached : Boolean;
+    Kind, Rec, RuleRec, LengthRec : String;
+    Reached, Delay : Boolean;
 begin
     L := eNoLayer;
     if LayerName <> '' then
@@ -8469,6 +8473,7 @@ begin
     List := TStringList.Create;
     Items := TStringList.Create;
     Rules := TStringList.Create;
+    Lengths := TStringList.Create;
     Props := TStringList.Create;
     try
         List.Text := StringReplace(Refs, '~', #13#10, REPLACEALL);
@@ -8509,6 +8514,7 @@ begin
                 if (i < 2) and (Prim.Net <> nil) then
                 begin
                     RuleRec := '';
+                    LengthRec := '';
                     Probe := PCBServer.PCBObjectFactory(eTrackObject, eNoDimension, eCreate_Default);
                     Probe.Layer := L;
                     Probe.Width := 10000;
@@ -8522,10 +8528,27 @@ begin
                         Rule := Board.FindDominantRuleForObject(Probe, eRule_DifferentialPairsRouting);
                         if Rule <> nil then
                             RuleRec := IntToStr(Rule.PreferedWidth[L]) + '|' + IntToStr(Rule.PreferedGap[L]) + '|' + Rule.Name;
+                        if Matched then
+                        begin
+                            // The pair can be routed without this rule
+                            try
+                                Rule := Board.FindDominantRuleForObject(Probe, eRule_MatchedLengths);
+                                if Rule <> nil then
+                                begin
+                                    Delay := False;
+                                    try Delay := Rule.UseDelayUnits; except end;
+                                    LengthRec := IntToStr(Rule.Tolerance) + '|' + GeoFlag(Rule.CheckNetsInDiffPair) + '|' +
+                                                 GeoFlag(Delay) + '|' + Rule.Name;
+                                end;
+                            except
+                                LengthRec := 'unread';
+                            end;
+                        end;
                     finally
                         Board.RemovePCBObject(Probe);
                     end;
                     Rules.Add('"' + JSONEscapeString(RuleRec) + '"');
+                    if Matched then Lengths.Add('"' + JSONEscapeString(LengthRec) + '"');
                 end;
             end;
             Items.Add('"' + JSONEscapeString(Rec) + '"');
@@ -8533,40 +8556,190 @@ begin
         AddJSONProperty(Props, 'board_path', Board.FileName);
         AddJSONProperty(Props, 'layer', Layer2String(L));
         Props.Add(BuildJSONArray(Rules, 'rules'));
+        if Matched then Props.Add(BuildJSONArray(Lengths, 'matched'));
         Props.Add(BuildJSONArray(Items, 'located'));
         Result := BuildJSONObject(Props);
     finally
         List.Free;
         Items.Free;
         Rules.Free;
+        Lengths.Free;
         Props.Free;
     end;
 end;
 
-// The net of a track record: its sixth field (route_diff_pair routes two
-// nets in one step), or MainNet when it has none; nil when there is no such net
-function GeoRecordNet(Board: IPCB_Board; Rec: String; MainNet: IPCB_Net): IPCB_Net;
+// stacks: the layer stacks along a pair, for route_diff_pair's width changes.
+// Points ('~'-separated x|y, internal units from the origin) as stack id|name
+// of the board area each is in, '' for none, 'unread' when reading it failed.
+// limits has, for each of Nets ('~'-separated) and each stack found, what the
+// differential pair rule Altium applies to a track of that net on LayerName
+// allows there: stack id|least|preferred|greatest width|least|preferred|
+// greatest gap|rule, or stack id|unread. As in GeoPair, the rule is looked up
+// for a probe track off the board that is removed straight after.
+function GeoStacks(Board: IPCB_Board; Points, LayerName, Nets: String): String;
+var
+    List, Areas, Stacks, Limits, Props : TStringList;
+    Area   : IPCB_Primitive;
+    Net    : IPCB_Net;
+    Probe  : IPCB_Track;
+    Rule   : IPCB_Rule;
+    i, j, L : Integer;
+    Rec, StackID : String;
+    Failed : Boolean;
+begin
+    L := ResolveBoardLayer(Board, LayerName);
+    if (L = eNoLayer) or (L > eBottomLayer) then
+    begin
+        Result := 'ERROR: ' + LayerName + ' is not a signal layer of this board';
+        Exit;
+    end;
+    List := TStringList.Create;
+    Areas := TStringList.Create;
+    Stacks := TStringList.Create;
+    Limits := TStringList.Create;
+    Props := TStringList.Create;
+    try
+        List.Text := StringReplace(Points, '~', #13#10, REPLACEALL);
+        Failed := False;
+        for i := 0 to List.Count - 1 do
+        begin
+            Rec := 'unread';
+            // After one failure the others would fail too
+            if not Failed then
+            begin
+                try
+                    Area := Board.GetBoardRegionAtPoint(Board.XOrigin + StrToInt(GetFieldFromPipeString(List[i], 0)),
+                                                        Board.YOrigin + StrToInt(GetFieldFromPipeString(List[i], 1)));
+                    if Area = nil then Rec := ''
+                    else
+                    begin
+                        StackID := Area.LayerStackID;
+                        Rec := StackID + '|' + Area.Name;
+                        if Stacks.IndexOf(StackID) < 0 then Stacks.Add(StackID);
+                    end;
+                except
+                    Rec := 'unread';
+                    Failed := True;
+                end;
+            end;
+            Areas.Add('"' + JSONEscapeString(Rec) + '"');
+        end;
+        List.Text := StringReplace(Nets, '~', #13#10, REPLACEALL);
+        for i := 0 to List.Count - 1 do
+        begin
+            Net := FindBoardNet(Board, List[i]);
+            if (Net <> nil) and (Stacks.Count > 0) then
+            begin
+                Probe := PCBServer.PCBObjectFactory(eTrackObject, eNoDimension, eCreate_Default);
+                Probe.Layer := L;
+                Probe.Width := 10000;
+                Probe.Net := Net;
+                Probe.x1 := Board.XOrigin - 900000000;
+                Probe.y1 := Board.YOrigin - 899000000;
+                Probe.x2 := Board.XOrigin - 899000000;
+                Probe.y2 := Board.YOrigin - 899000000;
+                Board.AddPCBObject(Probe);
+                try
+                    for j := 0 to Stacks.Count - 1 do
+                    begin
+                        StackID := Stacks[j];
+                        Rec := StackID + '|unread';
+                        try
+                            Rule := Board.FindDominantRuleForObject(Probe, eRule_DifferentialPairsRouting);
+                            if Rule <> nil then
+                                Rec := StackID + '|' + IntToStr(Rule.GetState_MinWidthAtSubStack(L, StackID)) + '|' +
+                                       IntToStr(Rule.GetState_PreferedWidthAtSubStack(L, StackID)) + '|' +
+                                       IntToStr(Rule.GetState_MaxWidthAtSubStack(L, StackID)) + '|' +
+                                       IntToStr(Rule.GetState_MinGapAtSubStack(L, StackID)) + '|' +
+                                       IntToStr(Rule.GetState_PreferedGapAtSubStack(L, StackID)) + '|' +
+                                       IntToStr(Rule.GetState_MaxGapAtSubStack(L, StackID)) + '|' + Rule.Name;
+                        except
+                            Rec := StackID + '|unread';
+                        end;
+                        Limits.Add('"' + JSONEscapeString(Rec) + '"');
+                    end;
+                finally
+                    Board.RemovePCBObject(Probe);
+                end;
+            end;
+        end;
+        AddJSONProperty(Props, 'board_path', Board.FileName);
+        Props.Add(BuildJSONArray(Limits, 'limits'));
+        Props.Add(BuildJSONArray(Areas, 'areas'));
+        Result := BuildJSONObject(Props);
+    finally
+        List.Free;
+        Areas.Free;
+        Stacks.Free;
+        Limits.Free;
+        Props.Free;
+    end;
+end;
+
+// The net of a track or piece record: everything from field Index on
+// (route_diff_pair routes two nets in one step), or MainNet when it has none;
+// nil when there is no such net
+function GeoRecordNet(Board: IPCB_Board; Rec: String; Index: Integer; MainNet: IPCB_Net): IPCB_Net;
 var
     Name : String;
 begin
-    Name := Trim(GeoFieldsFrom(Rec, 5));
+    Name := Trim(GeoFieldsFrom(Rec, Index));
     if Name = '' then Result := MainNet
     else Result := FindBoardNet(Board, Name);
 end;
 
+// The field of a piece record (see GeoRoute) its net starts at
+function GeoPieceNetField(Rec: String): Integer;
+begin
+    if GetFieldFromPipeString(Rec, 0) = 'A' then Result := 8 else Result := 7;
+end;
+
+// Adds the track or arc of a piece record (see GeoRoute) to the board
+function GeoAddPiece(Board: IPCB_Board; Rec: String; PieceNet: IPCB_Net): IPCB_Primitive;
+var
+    Prim : IPCB_Primitive;
+begin
+    if GetFieldFromPipeString(Rec, 0) = 'A' then
+    begin
+        Prim := PCBServer.PCBObjectFactory(eArcObject, eNoDimension, eCreate_Default);
+        Prim.XCenter := Board.XOrigin + StrToInt(GetFieldFromPipeString(Rec, 3));
+        Prim.YCenter := Board.YOrigin + StrToInt(GetFieldFromPipeString(Rec, 4));
+        Prim.Radius := StrToInt(GetFieldFromPipeString(Rec, 5));
+        Prim.StartAngle := StrToInt(GetFieldFromPipeString(Rec, 6)) / 1000;
+        Prim.EndAngle := StrToInt(GetFieldFromPipeString(Rec, 7)) / 1000;
+        Prim.LineWidth := StrToInt(GetFieldFromPipeString(Rec, 2));
+    end
+    else
+    begin
+        Prim := PCBServer.PCBObjectFactory(eTrackObject, eNoDimension, eCreate_Default);
+        Prim.x1 := Board.XOrigin + StrToInt(GetFieldFromPipeString(Rec, 3));
+        Prim.y1 := Board.YOrigin + StrToInt(GetFieldFromPipeString(Rec, 4));
+        Prim.x2 := Board.XOrigin + StrToInt(GetFieldFromPipeString(Rec, 5));
+        Prim.y2 := Board.YOrigin + StrToInt(GetFieldFromPipeString(Rec, 6));
+        Prim.Width := StrToInt(GetFieldFromPipeString(Rec, 2));
+    end;
+    Prim.Layer := ResolveBoardLayer(Board, GetFieldFromPipeString(Rec, 1));
+    Prim.Net := PieceNet;
+    Board.AddPCBObject(Prim);
+    PCBServer.SendMessageToRobots(Board.I_ObjectAddress, c_Broadcast, PCBM_BoardRegisteration, Prim.I_ObjectAddress);
+    Result := Prim;
+end;
+
 // route: Tracks 'layer|x1|y1|x2|y2' (and '|net' when it is not NetName) and
 // Vias 'x|y|layer|layer' per '~'-separated item (internal units from the
-// origin). Width, ViaSize,
+// origin). Pieces are tracks 'T|layer|width|x1|y1|x2|y2|net' and arcs
+// 'A|layer|width|xc|yc|r|a1|a2|net', each with its own width, the angles in
+// thousandths of a degree, counter-clockwise from a1 to a2. Width, ViaSize,
 // ViaHole 0: from the rules. The net and every layer are checked before
 // anything is added, so a bad item adds nothing. With Undo, a route that
 // breaks a rule (other than against pour copper) is taken off again before
 // the undo step closes: nothing of it is left, and Ctrl+Z cannot bring it
 // back.
-function GeoRoute(Board: IPCB_Board; NetName, Tracks, Vias, Layers: String; Width, ViaSize, ViaHole: Integer;
+function GeoRoute(Board: IPCB_Board; NetName, Tracks, Pieces, Vias, Layers: String; Width, ViaSize, ViaHole: Integer;
                   Check, Undo: Boolean): String;
 var
     Net, TrackNet, OtherNet : IPCB_Net;
-    TrackList, ViaList, LayerList, Items, Made, Props : TStringList;
+    TrackList, PieceList, ViaList, LayerList, Items, Made, Props : TStringList;
     Created : TInterfaceList;
     Track  : IPCB_Track;
     Via    : IPCB_Via;
@@ -8583,6 +8756,7 @@ begin
         Exit;
     end;
     TrackList := TStringList.Create;
+    PieceList := TStringList.Create;
     ViaList := TStringList.Create;
     LayerList := TStringList.Create;
     Items := TStringList.Create;
@@ -8591,6 +8765,7 @@ begin
     Created := TInterfaceList.Create;
     try
         TrackList.Text := StringReplace(Tracks, '~', #13#10, REPLACEALL);
+        PieceList.Text := StringReplace(Pieces, '~', #13#10, REPLACEALL);
         ViaList.Text := StringReplace(Vias, '~', #13#10, REPLACEALL);
         // Every layer is checked before PreProcess, as in CreateVias:
         // String2Layer alone accepts layers the board does not have
@@ -8610,8 +8785,21 @@ begin
                 L := ResolveBoardLayer(Board, GetFieldFromPipeString(TrackList[i], 0));
                 if (L = eNoLayer) or (L > eBottomLayer) then
                     Bad := GetFieldFromPipeString(TrackList[i], 0) + ' is not a signal layer of this board';
-                if GeoRecordNet(Board, TrackList[i], Net) = nil then
+                if GeoRecordNet(Board, TrackList[i], 5, Net) = nil then
                     Bad := 'no net ' + GeoFieldsFrom(TrackList[i], 5) + ' on the board';
+            end;
+        for i := 0 to PieceList.Count - 1 do
+            if Trim(PieceList[i]) <> '' then
+            begin
+                L := ResolveBoardLayer(Board, GetFieldFromPipeString(PieceList[i], 1));
+                if (L = eNoLayer) or (L > eBottomLayer) then
+                    Bad := GetFieldFromPipeString(PieceList[i], 1) + ' is not a signal layer of this board';
+                if GeoRecordNet(Board, PieceList[i], GeoPieceNetField(PieceList[i]), Net) = nil then
+                    Bad := 'no net ' + GeoFieldsFrom(PieceList[i], GeoPieceNetField(PieceList[i])) + ' on the board';
+                if (GetFieldFromPipeString(PieceList[i], 0) <> 'T') and (GetFieldFromPipeString(PieceList[i], 0) <> 'A') then
+                    Bad := 'a piece is a track (T) or an arc (A), not ' + GetFieldFromPipeString(PieceList[i], 0);
+                if StrToIntDef(GetFieldFromPipeString(PieceList[i], 2), 0) <= 0 then
+                    Bad := 'a piece needs a width';
             end;
         for i := 0 to ViaList.Count - 1 do
             if Trim(ViaList[i]) <> '' then
@@ -8640,7 +8828,7 @@ begin
             for i := 0 to TrackList.Count - 1 do
             begin
                 if Trim(TrackList[i]) = '' then Continue;
-                TrackNet := GeoRecordNet(Board, TrackList[i], Net);
+                TrackNet := GeoRecordNet(Board, TrackList[i], 5, Net);
                 if TrackNet.Name <> Net.Name then OtherNet := TrackNet;
                 Track := PCBServer.PCBObjectFactory(eTrackObject, eNoDimension, eCreate_Default);
                 Track.x1 := Board.XOrigin + StrToInt(GetFieldFromPipeString(TrackList[i], 1));
@@ -8666,6 +8854,14 @@ begin
                     end;
                 end;
                 Created.Add(Track);
+            end;
+            for i := 0 to PieceList.Count - 1 do
+            begin
+                if Trim(PieceList[i]) = '' then Continue;
+                TrackNet := GeoRecordNet(Board, PieceList[i], GeoPieceNetField(PieceList[i]), Net);
+                if TrackNet.Name <> Net.Name then OtherNet := TrackNet;
+                Prim := GeoAddPiece(Board, PieceList[i], TrackNet);
+                Created.Add(Prim);
             end;
             for i := 0 to ViaList.Count - 1 do
             begin
@@ -8731,6 +8927,7 @@ begin
         Result := BuildJSONObject(Props);
     finally
         TrackList.Free;
+        PieceList.Free;
         ViaList.Free;
         LayerList.Free;
         Items.Free;
@@ -8741,7 +8938,7 @@ begin
 end;
 
 // geometry requests: "geometry" names the command (area, outline, clearance,
-// locate, pair, route, check, drag)
+// locate, pair, stacks, route, check, drag)
 function ExecuteGeometry(RequestData: TStringList): String;
 var
     Board : IPCB_Board;
@@ -8771,9 +8968,14 @@ begin
     else if Cmd = 'locate' then
         Result := GeoLocate(Board, RequestText(RequestData, 'refs', ''))
     else if Cmd = 'pair' then
-        Result := GeoPair(Board, RequestText(RequestData, 'refs', ''), RequestText(RequestData, 'layer', ''))
+        Result := GeoPair(Board, RequestText(RequestData, 'refs', ''), RequestText(RequestData, 'layer', ''),
+                          RequestText(RequestData, 'matched', 'false') = 'true')
+    else if Cmd = 'stacks' then
+        Result := GeoStacks(Board, RequestText(RequestData, 'points', ''), RequestText(RequestData, 'layer', ''),
+                            RequestText(RequestData, 'nets', ''))
     else if Cmd = 'route' then
         Result := GeoRoute(Board, RequestText(RequestData, 'net', ''), RequestText(RequestData, 'tracks', ''),
+                           RequestText(RequestData, 'pieces', ''),
                            RequestText(RequestData, 'vias', ''), RequestText(RequestData, 'layers', ''),
                            StrToInt(RequestText(RequestData, 'width', '0')),
                            StrToInt(RequestText(RequestData, 'via_size', '0')),
