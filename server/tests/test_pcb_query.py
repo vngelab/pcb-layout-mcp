@@ -269,14 +269,38 @@ class WatchedCommandTest(unittest.TestCase):
         self.assertEqual(stops, [])
 
 
+def message_box_off_screen(text, title):
+    """A real OK/Cancel message box, moved past the edge of the desktop before
+    Windows shows it, so that running the tests flashes nothing. Returns the
+    button pressed."""
+    user32 = ctypes.WinDLL("user32")
+    hook_proc = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, ctypes.c_size_t, ctypes.c_ssize_t)
+    user32.SetWindowsHookExW.argtypes = [ctypes.c_int, hook_proc, ctypes.c_void_p, ctypes.c_uint]
+    user32.SetWindowsHookExW.restype = ctypes.c_void_p
+    user32.UnhookWindowsHookEx.argtypes = [ctypes.c_void_p]
+    user32.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p] + [ctypes.c_int] * 4 + [ctypes.c_uint]
+
+    @hook_proc
+    def moved(code, hwnd, _):
+        if code == 5:  # HCBT_ACTIVATE: created and placed, not shown yet
+            user32.SetWindowPos(hwnd, None, -32000, -32000, 0, 0, 0x15)  # no size, z-order or activation
+        return 0
+
+    hook = user32.SetWindowsHookExW(5, moved, None, ctypes.windll.kernel32.GetCurrentThreadId())  # WH_CBT
+    try:
+        return user32.MessageBoxW(None, text, title, 0x11)
+    finally:
+        user32.UnhookWindowsHookEx(hook)
+
+
 @unittest.skipUnless(os.name == "nt", "message boxes are Windows'")
 class ErrorDialogTest(unittest.TestCase):
     def test_box_is_answered_in_any_windows_language(self):
         # A box like Altium's, put up by this process: its buttons carry the
         # names this Windows gives them
         answers = []
-        box = threading.Thread(target=lambda: answers.append(ctypes.windll.user32.MessageBoxW(
-            None, "( expected\r\n at Line:2, Char:68.\r\n\r\nContinue execution?", "X2 test", 0x11)), daemon=True)
+        box = threading.Thread(target=lambda: answers.append(message_box_off_screen(
+            "( expected\r\n at Line:2, Char:68.\r\n\r\nContinue execution?", "X2 test")), daemon=True)
 
         async def answer():
             errors, abort = [], asyncio.Event()
