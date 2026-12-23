@@ -4,8 +4,10 @@ needed: the bridge and the Windows calls are faked).
 Run from server/:  python -m unittest tests.test_pcb_query -v
 """
 import asyncio
+import ctypes
 import os
 import sys
+import threading
 import unittest
 from unittest import mock
 
@@ -139,9 +141,9 @@ class RuleKindTest(unittest.TestCase):
         note = nearest_note({"object_b_nearest_of": 2})
         self.assertIn("object_b matched 2 objects", note)
         self.assertIn("nearest to object_a", note)
+        self.assertIn("regions it poured", note)
         self.assertIn("object_a matched 4", nearest_note({"object_a_nearest_of": 4}))
 
-        self.assertIn("regions it poured", note)
 
 class FakeUser32:
     """EnumWindows over a set of windows; records whose text was asked for."""
@@ -265,6 +267,33 @@ class WatchedCommandTest(unittest.TestCase):
         self.assertEqual(watched, [])
         self.assertNotIn("aborted", response)
         self.assertEqual(stops, [])
+
+
+@unittest.skipUnless(os.name == "nt", "message boxes are Windows'")
+class ErrorDialogTest(unittest.TestCase):
+    def test_box_is_answered_in_any_windows_language(self):
+        # A box like Altium's, put up by this process: its buttons carry the
+        # names this Windows gives them
+        answers = []
+        box = threading.Thread(target=lambda: answers.append(ctypes.windll.user32.MessageBoxW(
+            None, "( expected\r\n at Line:2, Char:68.\r\n\r\nContinue execution?", "X2 test", 0x11)), daemon=True)
+
+        async def answer():
+            errors, abort = [], asyncio.Event()
+            watcher = asyncio.create_task(pcb_query.watch_errors(errors, abort))
+            for _ in range(50):
+                await asyncio.sleep(0.1)
+                if errors and not box.is_alive():
+                    break
+            watcher.cancel()
+            return errors, abort.is_set()
+
+        with mock.patch.object(pcb_query, "_process_name", lambda h: "X2.EXE"):
+            box.start()
+            errors, aborted = asyncio.run(answer())
+        self.assertEqual(errors, ["( expected at Line:2, Char:68."])
+        self.assertEqual(answers, [1])  # IDOK
+        self.assertFalse(aborted)
 
 
 class RunQueryTest(unittest.TestCase):

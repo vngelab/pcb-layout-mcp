@@ -229,7 +229,9 @@ def _error_dialogs():
             user32.EnumChildWindows(h, _proto(lambda c, _: kids.append(c) or True), 0)
             message = next((_text(c) for c in kids
                             if _cls(c) == "Static" and "Continue execution" in _text(c)), "")
-            ok = next((c for c in kids if _text(c) == "OK"), None)
+            # By its number (IDOK), not its text: Windows names it in its own
+            # language, on a Russian one in Cyrillic letters that look alike
+            ok = user32.GetDlgItem(h, 1)
             if message and ok:
                 found.append((h, message, ok))
         return True
