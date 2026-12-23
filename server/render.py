@@ -237,14 +237,18 @@ def render_pcb(objects: List[dict], bbox, layers: Optional[List[str]] = None, dp
                stack: Optional[List[str]] = None) -> Tuple[Image.Image, dict]:
     """Draw board objects (objects_in_area dicts in mils, with region
     contours) inside bbox [x1, y1, x2, y2] (mils), layer by layer. stack is
-    the board's copper layers top to bottom, for the layers a blind via spans."""
+    the board's copper layers top to bottom, for the layers a blind via spans.
+    Regions and fills on Multi Layer are drawn only when layers names it, and
+    under the other layers: one the size of the board would cover them all."""
     cv = Canvas(bbox, dpi, PCB_BACKGROUND)
     wanted = {layer_key(l) for l in (layers or DEFAULT_PCB_LAYERS)}
+    multi_areas = MULTI_LAYER in {layer_key(l) for l in (layers or [])}
     copper_wanted = any(is_copper_layer(l, stack) for l in wanted)
     if copper_wanted:
         wanted.add(MULTI_LAYER)
     by_layer: Dict[str, List[dict]] = {}
     names: Dict[str, str] = {}          # layer key -> Altium's name, for drawn
+    under = []                          # Multi Layer regions and fills
     vias = []
     texts = []
     for o in objects:
@@ -257,11 +261,19 @@ def render_pcb(objects: List[dict], bbox, layers: Optional[List[str]] = None, dp
         layer = layer_key(o.get("layer"))
         if layer not in wanted:
             continue
+        area = layer == MULTI_LAYER and o["kind"] in ("region", "fill")
+        if area and not multi_areas:
+            continue
         names.setdefault(layer, (o.get("layer") or "").lower())
+        if area:
+            under.append(o)
+            continue
         (texts if o["kind"] == "text" else by_layer.setdefault(layer, [])).append(o)
 
     drawn = {}
-    for key in sorted(by_layer, key=layer_order):
+    passes = [(MULTI_LAYER, under)] if under else []
+    passes += [(key, by_layer[key]) for key in sorted(by_layer, key=layer_order)]
+    for key, group in passes:
         layer = names[key]
         colour = layer_colour(layer)
         # Pours on an image of their own, each region with its holes cut, and
@@ -269,7 +281,7 @@ def render_pcb(objects: List[dict], bbox, layers: Optional[List[str]] = None, dp
         sheet = Image.new("RGBA", cv.size, (0, 0, 0, 0))
         copper = Image.new("RGBA", cv.size, (0, 0, 0, 0))
         draw = ImageDraw.Draw(copper)
-        for o in by_layer[key]:
+        for o in group:
             k = o["kind"]
             if k == "track":
                 _segment(draw, cv, o["x1"], o["y1"], o["x2"], o["y2"], o["width"], colour)

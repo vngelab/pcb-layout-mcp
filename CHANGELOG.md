@@ -14,3 +14,4 @@ Based on upstream altium-mcp v0.8.1.
 - `which_rule` accepts a pair where one side matches several objects (up to 200) and takes the nearest one, so you can ask about a via against a copper pour. The pour counts as the regions it poured, not as its outline.
 - A query Altium cannot read is reported as an error in any Windows language. Before, on a Windows that does not label the button "OK" in Latin letters, Altium's error dialog stayed open and the query came back empty.
 - `place_copper` and `place_polygon_pour` close the outline of a polygon pour. Before, the outline of a selected pour could run to the board origin.
+- `render_pcb` draws regions and fills on Multi Layer only when `layers` names it, and under the copper. Before, such a region or fill hid all the copper beneath it.

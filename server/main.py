@@ -7141,7 +7141,8 @@ async def render_pcb(ctx: Context, bbox: list = None, layers: list = None, dpi: 
             Layer and Top Overlay; e.g. ["Bottom Layer", "Bottom Overlay"] for
             the bottom side or ["Mid Layer 1"]. Through-hole pads and through
             vias show with any copper layer, a blind via only with a layer it
-            spans.
+            spans. Regions and fills on Multi Layer are drawn only when layers
+            names it, and under the copper.
         dpi (float): Pixels per inch of board (default 300); lowered so the
             longer side stays within 4000 pixels.
         unit (str): "mil" (default) or "mm", for bbox.

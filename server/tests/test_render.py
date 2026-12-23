@@ -61,6 +61,33 @@ class PcbTest(unittest.TestCase):
         self.assertEqual(px(image, self.BOX, 370, 40, 1000), (0, 0, 0))
         self.assertEqual(render.layer_colour("multi-layer"), render.layer_colour("Multi Layer"))
 
+    def test_multi_layer_area_does_not_hide_copper(self):
+        track = {"kind": "track", "layer": "Mid Layer 2", "x1": 20, "y1": 100, "x2": 380, "y2": 100, "width": 20}
+        top = dict(track, layer="Top Layer", y1=160, y2=160)
+        pad = self.OBJECTS[4]
+        region = {"kind": "region", "layer": "Multi Layer", "bounds": [0, 0, 400, 200], "contours": [
+            {"hole": False, "points": [(0, 0), (400, 0), (400, 200), (0, 200)]}]}
+        fill = {"kind": "fill", "layer": "Multi Layer", "x1": 0, "y1": 0, "x2": 400, "y2": 200, "rotation": 0}
+        grey = render.layer_colour("Multi Layer")
+        for area in (region, fill):
+            objects = [track, top, pad, area]
+            # not asked for by name: the picture is the one without the area
+            for asked, y in ((["Mid Layer 2"], 100), (None, 160), ([], 160)):
+                image, info = render.render_pcb(objects, self.BOX, layers=asked, dpi=1000)
+                plain, _ = render.render_pcb([track, top, pad], self.BOX, layers=asked, dpi=1000)
+                self.assertTrue(image.tobytes() == plain.tobytes(), (area["kind"], asked))
+                self.assertNotEqual(px(image, self.BOX, 100, y, 1000), (0, 0, 0))
+                self.assertEqual(px(image, self.BOX, 370, 40, 1000), grey)       # the pad is still drawn
+                self.assertEqual(info["drawn"]["multi layer"], 1)
+            _, info = render.render_pcb([track, area], self.BOX, layers=["Mid Layer 2"], dpi=1000)
+            self.assertNotIn("multi layer", info["drawn"])
+            # asked for by name, in any spelling: drawn, under the copper
+            image, info = render.render_pcb(objects, self.BOX, layers=["Mid Layer 2", "multi-layer"], dpi=1000)
+            self.assertEqual(px(image, self.BOX, 200, 40, 1000), grey)
+            self.assertNotEqual(px(image, self.BOX, 100, 100, 1000), grey)
+            self.assertEqual(px(image, self.BOX, 350, 40, 1000), render.HOLE_COLOUR)
+            self.assertEqual(info["drawn"]["multi layer"], 2)
+
     def test_vias_only_on_layers_they_span(self):
         stack = ["Top Layer", "Mid Layer 1", "Mid Layer 2", "Bottom Layer"]
         blind = {"kind": "via", "x": 100, "y": 100, "size": 30, "hole": 12, "low_layer": "Top Layer",
