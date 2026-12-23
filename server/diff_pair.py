@@ -1,10 +1,14 @@
 """The two tracks of a differential pair, planned as one route.
 
-A pair leaves its two pads as wide as the pads are apart. Each line runs
-straight to the edge of its pad and turns there at 45 degrees towards the
-other one, until the pair is at its gap; from then on both lines follow one
-centre line, half the pair's pitch to either side. The far end is the same,
-the other way round.
+A pair leaves its two pads as wide as the pads are apart. Where the turn
+towards the gap starts depends on the pads. With room for the gap between
+them, both lines turn at 45 degrees while still on their pads, early enough
+to be at the gap at the pad edge; pads too far apart for that turn at once.
+With less room, or with pads closer than the pair's pitch, the lines run
+straight to the pad edge and turn there: on the pads they would come too near
+the other pad, or the next one. From then on both lines follow one centre
+line, half the pair's pitch to either side. The far end is the same, the
+other way round.
 
 Everything is in Altium's internal units (10000 per mil) from the board
 origin. Every segment is exactly 0, 45 or 90 degrees: a line is kept as an
@@ -23,6 +27,10 @@ EXITS = {"right": 0, "up": 2, "left": 4, "down": 6}
 TURN_COST = {0: 0, 1: 1, 2: 4}
 # A right angle is cut this many pair pitches from the corner by default
 CHAMFER_PITCHES = 3
+# A waypoint (or the axis of the end pads) this close to a straight line from
+# the point before it is meant to be on it: 1 mil. Coordinates arrive rounded,
+# and a jog that small leaves no room for the pair's corners
+ALIGN = 10000
 
 
 class PairError(ValueError):
@@ -100,13 +108,35 @@ def exit_direction(p: Point, n: Point, towards: Point, wanted: str = "") -> int:
     return best
 
 
-class _Fan:
-    """The pair between its two pads and the point where it is at its gap."""
+def _onto(p: Point, q: Point, d: int) -> Point:
+    """p moved onto the line through q in direction d."""
+    ux, uy = DIRS[d]
+    if not uy:
+        return p[0], q[1]
+    return q[0] + ux * uy * (p[1] - q[1]), p[1]
 
-    def __init__(self, p: Point, n: Point, reach_p: int, reach_n: int, d: int, pitch: int):
+
+def _aligned(p: Point, q: Point) -> Point:
+    """p, moved onto a line of 0, 45 or 90 degrees through q when it is
+    within ALIGN of one."""
+    near = min((_onto(p, q, d) for d in range(4)), key=lambda c: math.dist(c, p))
+    return near if math.dist(near, p) <= ALIGN and near != q else p
+
+
+class _Fan:
+    """The pair between its two pads and the point where it is at its gap.
+
+    axis: a point the centre line passes through, when it is not to be
+    exactly half way between the pads."""
+
+    def __init__(self, p: Point, n: Point, p_pad: tuple, n_pad: tuple, d: int, width: int, gap: int,
+                 axis: Optional[Point] = None):
         self.d = d
         u = DIRS[d]
+        pitch = width + gap
         self.mid = ((p[0] + n[0]) // 2, (p[1] + n[1]) // 2)
+        if axis:
+            self.mid = _onto(self.mid, axis, d)
         # Twice the lateral distance to the axis, positive to the left of d
         side = _cross(u, _sub(p, n))
         if not side:
@@ -114,16 +144,19 @@ class _Fan:
                             "give another exit (left, right, up or down)")
         self.p_left = side > 0
         apart = abs(side) / math.hypot(*u)
-        # Both lines turn at the same height, past the edge of both pads
-        height = max(_dot(u, p) + _dot(u, u) * _steps(reach_p, d), _dot(u, n) + _dot(u, u) * _steps(reach_n, d))
-        inwards = apart > pitch
+        # Both lines turn at the same height: at the edge of the pad reaching
+        # further, or before it so that they are at the gap there
+        height = max(_dot(u, p) + _dot(u, u) * _steps(pad_reach(*p_pad, d), d),
+                     _dot(u, n) + _dot(u, u) * _steps(pad_reach(*n_pad, d), d))
+        across = (d + 2) % 8
+        if apart > pitch and apart - pad_reach(*p_pad, across) - pad_reach(*n_pad, across) >= gap:
+            height = max(height - _dot(u, u) * _steps((apart - pitch) / 2, d), _dot(u, p), _dot(u, n))
         self.lines = []
         for start, left in ((p, self.p_left), (n, not self.p_left)):
             edge = _step(start, d, -(-(height - _dot(u, start)) // _dot(u, u)))
-            # Towards the axis is a right turn for the left line
-            slant = (d + (-1 if left == inwards else 1)) % 8
-            joint = _meet(edge, slant, _offset(self.mid, d, left, pitch), d)
-            self.lines.append((start, edge, slant, joint))
+            beside = _offset(self.mid, d, left, pitch)
+            slant = (d + (1 if _cross(u, _sub(beside, edge)) > 0 else -1)) % 8
+            self.lines.append((start, edge, slant, _meet(edge, slant, beside, d)))
         top = max(_dot(u, line[3]) for line in self.lines)
         self.centre = _step(self.mid, d, -(-(top - _dot(u, self.mid)) // _dot(u, u)))
         self.slant_length = round(max(math.dist(line[1], line[3]) for line in self.lines))
@@ -216,7 +249,8 @@ def plan_pair(start: dict, waypoints: List[Point], end: Optional[dict], width: i
     start and end are {"p": (x, y), "n": (x, y), "p_pad", "n_pad": (x size,
     y size, rotation in degrees), "exit": "" or a key of EXITS}; end None
     leaves the pair open at the last waypoint. waypoints are points of the
-    centre line. Returns {"p", "n": [(x1, y1, x2, y2)], "p_length",
+    centre line; one within ALIGN of a straight line from the point before
+    it is moved onto that line. Returns {"p", "n": [(x1, y1, x2, y2)], "p_length",
     "n_length", "start_converge", "end_converge"}. Raises PairError.
     """
     if width <= 0 or gap <= 0:
@@ -228,12 +262,20 @@ def plan_pair(start: dict, waypoints: List[Point], end: Optional[dict], width: i
     def middle(e):
         return (e["p"][0] + e["n"][0]) // 2, (e["p"][1] + e["n"][1]) // 2
 
-    def fan(e, towards):
+    def fan(e, towards, axis=None):
         d = exit_direction(e["p"], e["n"], towards, e.get("exit", ""))
-        return _Fan(e["p"], e["n"], pad_reach(*e["p_pad"], d), pad_reach(*e["n_pad"], d), d, pitch)
+        return _Fan(e["p"], e["n"], e["p_pad"], e["n_pad"], d, width, gap, axis)
 
     first = fan(start, waypoints[0] if waypoints else middle(end))
-    last = fan(end, waypoints[-1] if waypoints else middle(start)) if end else None
+    before, given, waypoints = first.centre, waypoints, []
+    for point in given:
+        before = _aligned(point, before)
+        waypoints.append(before)
+    last = None
+    if end:
+        last = fan(end, given[-1] if given else middle(start))
+        if 0 < math.dist(_onto(last.mid, before, last.d), last.mid) <= ALIGN:
+            last = fan(end, given[-1] if given else middle(start), before)
     # One pitch straight on at the gap before the first turn
     points = [first.centre, _step(first.centre, first.d, _steps(pitch, first.d))] + list(waypoints)
     if last:

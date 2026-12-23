@@ -63,16 +63,65 @@ class PlanPairTest(unittest.TestCase):
                 self.assertFalse(crosses(s, t))
                 self.assertGreaterEqual(distance(s, t), min(width + gap, plan.get("apart", math.inf)) - 1)
 
-    def test_converges_at_45_degrees_from_the_pad_edge(self):
-        # pads 50 mil apart, 60 long: edge at 30, pitch 5 + 7 = 12
+    def test_is_at_the_gap_at_the_pad_edge(self):
+        # pads 50 mil apart, 60 long: edge at 30, pitch 5 + 7 = 12, 19 mil across for each line
         plan = diff_pair.plan_pair(end((0, 50), (0, 0)), mils((400, 25)), None, 5 * MIL, 7 * MIL)
         self.assertEqual(plan["p"], [tuple(v * MIL for v in s) for s in
-                                     ((0, 50, 30, 50), (30, 50, 49, 31), (49, 31, 400, 31))])
+                                     ((0, 50, 11, 50), (11, 50, 30, 31), (30, 31, 400, 31))])
         self.assertEqual(plan["n"], [tuple(v * MIL for v in s) for s in
-                                     ((0, 0, 30, 0), (30, 0, 49, 19), (49, 19, 400, 19))])
+                                     ((0, 0, 11, 0), (11, 0, 30, 19), (30, 19, 400, 19))])
         self.assertEqual(plan["p_length"], plan["n_length"])
         self.assertEqual(plan["start_converge"], round(19 * MIL * math.sqrt(2)))
         self.check(plan, 5 * MIL, 7 * MIL)
+
+    def test_no_room_for_the_gap_between_the_pads_turns_at_the_edge(self):
+        # 6 mil between pads of 14 on a pitch of 20: at a gap of 7 a line turning on its pad comes too near the other
+        plan = diff_pair.plan_pair(end((0, 20), (0, 0), (30 * MIL, 14 * MIL, 0)), mils((400, 10)), None,
+                                   5 * MIL, 7 * MIL)
+        self.assertEqual(plan["p"][0], (0, 20 * MIL, 15 * MIL, 20 * MIL))
+        # with the gap exactly fitting it turns on the pad
+        plan = diff_pair.plan_pair(end((0, 20), (0, 0), (30 * MIL, 13 * MIL, 0)), mils((400, 10)), None,
+                                   5 * MIL, 7 * MIL)
+        self.assertEqual(plan["p"][1], (11 * MIL, 20 * MIL, 15 * MIL, 16 * MIL))
+
+    def test_pads_far_apart_turn_at_once(self):
+        plan = diff_pair.plan_pair(end((0, 200), (0, 0)), mils((400, 100)), None, 5 * MIL, 7 * MIL)
+        self.assertEqual(plan["p"], [tuple(v * MIL for v in s) for s in ((0, 200, 94, 106), (94, 106, 400, 106))])
+        self.check(plan, 5 * MIL, 7 * MIL)
+
+    def test_lines_keep_the_gap_to_the_other_pad(self):
+        rng = random.Random(3)
+        for _ in range(500):
+            w, g = rng.randint(3 * MIL, 8 * MIL), rng.randint(4 * MIL, 10 * MIL)
+            wide = rng.randint(6 * MIL, 40 * MIL)
+            a = wide + rng.randint(g, 5 * g)
+            pad = (rng.randint(10 * MIL, 80 * MIL), wide, 0)
+            plan = diff_pair.plan_pair({"p": (0, a), "n": (0, 0), "p_pad": pad, "n_pad": pad, "exit": "right"},
+                                       [(900 * MIL, a // 2)], None, w, g)
+            for x1, y1, x2, y2 in plan["p"]:
+                # over the length of the other pad, whose near side is at wide / 2
+                if min(x1, x2) < pad[0] // 2:
+                    at = min(max(x1, x2), pad[0] // 2)
+                    y = y1 if y1 == y2 else y1 - (at - x1)
+                    self.assertGreaterEqual(y - w / 2 - wide / 2, g - 3)
+
+    def test_rounded_waypoint_is_taken_onto_the_axis(self):
+        exact = diff_pair.plan_pair(end((0, 50), (0, 0)), mils((400, 25)), None, 5 * MIL, 7 * MIL)
+        for off in (1, -10, 5000, -10000):
+            plan = diff_pair.plan_pair(end((0, 50), (0, 0)), [(400 * MIL, 25 * MIL + off)], None, 5 * MIL, 7 * MIL)
+            self.assertEqual((plan["p"], plan["n"]), (exact["p"], exact["n"]))
+        # further off is meant, and routed
+        plan = diff_pair.plan_pair(end((0, 50), (0, 0)), mils((300, 65), (600, 65)), None, 5 * MIL, 7 * MIL)
+        self.assertEqual(plan["p"][-1][3], 71 * MIL)
+
+    def test_end_pads_a_little_off_the_axis_give_no_jog(self):
+        for off in (1, 2107, -9999):
+            stop = {"p": (600 * MIL, 50 * MIL + off), "n": (600 * MIL, off), "p_pad": PAD, "n_pad": PAD, "exit": ""}
+            for way in ([], mils((300, 25))):
+                plan = diff_pair.plan_pair(end((0, 50), (0, 0)), way, stop, 5 * MIL, 7 * MIL)
+                self.check(plan, 5 * MIL, 7 * MIL)
+                self.assertEqual((len(plan["p"]), len(plan["n"])), (5, 5))
+                self.assertEqual((plan["p"][-1][2:], plan["n"][-1][2:]), (stop["p"], stop["n"]))
 
     def test_all_four_sides(self):
         for p, n, way in (((0, 50), (0, 0), (-400, 25)), ((0, 0), (50, 0), (25, 400)), ((0, 0), (50, 0), (25, -400))):
@@ -93,8 +142,8 @@ class PlanPairTest(unittest.TestCase):
 
     def test_staggered_pads_turn_at_the_same_height(self):
         plan = diff_pair.plan_pair(end((0, 50), (8, 0)), mils((400, 25)), None, 5 * MIL, 7 * MIL)
-        self.assertEqual(plan["p"][0][2], 38 * MIL)
-        self.assertEqual(plan["n"][0][2], 38 * MIL)
+        self.assertEqual(plan["p"][0][2], 19 * MIL)
+        self.assertEqual(plan["n"][0][2], 19 * MIL)
 
     def test_component_at_45_degrees(self):
         plan = diff_pair.plan_pair(end((0, 40), (40, 0), (60 * MIL, 30 * MIL, 45)), mils((400, 400)), None,
@@ -121,7 +170,7 @@ class PlanPairTest(unittest.TestCase):
 
     def test_no_room_is_refused(self):
         with self.assertRaisesRegex(diff_pair.PairError, "not enough room|back on itself"):
-            diff_pair.plan_pair(end((0, 50), (0, 0)), mils((63, 25), (64, 400)), None, 5 * MIL, 7 * MIL)
+            diff_pair.plan_pair(end((0, 50), (0, 0)), [(400 * MIL, 26 * MIL + 5000)], None, 5 * MIL, 7 * MIL)
 
     def test_pads_in_line_with_the_exit_are_refused(self):
         with self.assertRaisesRegex(diff_pair.PairError, "one behind the other"):
@@ -180,7 +229,7 @@ class RouteDiffPairTest(unittest.TestCase):
         self.assertTrue(reply["success"], reply)
         self.assertEqual((reply["width"], reply["gap"], reply["rule"]), (5, 7, "DiffPairs"))
         self.assertEqual(reply["p"]["net"], "D_P")
-        self.assertEqual(reply["p"]["tracks"][1], [30, 50, 49, 31])
+        self.assertEqual(reply["p"]["tracks"][1], [11, 50, 30, 31])
         self.assertEqual([p["geometry"] for p in sent], ["pair"])
 
     def test_routes_both_nets_in_one_command(self):

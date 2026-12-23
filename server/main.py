@@ -6771,12 +6771,14 @@ async def route_diff_pair(ctx: Context, start: list, waypoints: list = None, end
     two pads or vias along a common centre line, and check the new copper
     against the board's rules.
 
-    Pads are usually further apart than the pair's gap. Each line runs
-    straight to the edge of its pad and turns there at 45 degrees towards
-    the other, both at the same height, until the pair is at its gap. From
-    there the lines stay at the gap through every corner, up to the same
-    entry at the end pads. Use this rather than two route_path calls or
-    place_copper for a pair.
+    Pads are usually further apart than the pair's gap. Both lines turn
+    towards each other at 45 degrees at the same height, and where they do
+    depends on the pads: with room for the gap between the pads, already on
+    the pad, so that the pair is at its gap at the pad edge (pads very far
+    apart turn at once and get there later); with less room, or pads closer
+    than the pair itself, at the pad edge. From there the lines stay at the
+    gap through every corner, up to the same entry at the end pads. Use this
+    rather than two route_path calls or place_copper for a pair.
 
     Width and gap are the preferred ones of the differential pair routing
     rule Altium applies to these nets on this layer, so on a board with
@@ -6792,7 +6794,9 @@ async def route_diff_pair(ctx: Context, start: list, waypoints: list = None, end
             are the pair's nets.
         waypoints (list): Points [x, y] of the pair's centre line, from the
             board origin. The first lies ahead of the pads, in the direction
-            the pair leaves them. Optional when end is given.
+            the pair leaves them. Optional when end is given. A point within
+            1 mil of a straight or 45 degree line from the one before is
+            moved onto it, so rounded coordinates give no jog.
         end (list): The two pads or vias it ends at, in any order; empty
             leaves both lines open at the last waypoint.
         layer (str): The signal layer; default the start pads' layer (Top
