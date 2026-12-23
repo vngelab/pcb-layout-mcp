@@ -119,7 +119,7 @@ def nearest_note(result: dict) -> str:
     for side, other in (("object_a", "object_b"), ("object_b", "object_a")):
         count = result.get(side + "_nearest_of")
         if count:
-            return (f"{side} matched {count} objects (a copper pour is several regions); the one "
+            return (f"{side} matched {count} objects (a copper pour counts as the regions it poured); the one "
                     f"nearest to {other} was taken, as the DRC tests it. For another one narrow "
                     f"the expression or the area.")
     return ""

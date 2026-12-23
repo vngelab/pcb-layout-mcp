@@ -4618,8 +4618,8 @@ async def which_rule(ctx: Context, object_a: str, object_b: str = "", rule_kind:
 
     For a pair, one side may match several objects when the other matches
     one: the nearest of them is taken, and the reply says so. This is how
-    to ask about a via or a pad against a copper pour, which is several
-    regions: object_b="IsRegion And InNet('GND') And OnLayer('Mid Layer 1')".
+    to ask about a via or a pad against a copper pour, which counts as the
+    regions it poured, not as its outline: object_b="IsRegion And InNet('GND') And OnLayer('Mid Layer 1')".
 
     Args:
         object_a (str): Query expression for the object.

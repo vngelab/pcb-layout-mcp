@@ -6035,6 +6035,55 @@ begin
               (Kind = eRule_SilkToSolderMaskClearance) or (Kind = eRule_ComponentClearance);
 end;
 
+// which_rule: puts the copper a pour poured in place of the pour itself. A
+// polygon object is the whole outline, holes and all, so everything inside it
+// is at distance 0 and fails a clearance the poured copper keeps. A pour that
+// poured nothing stays.
+procedure QueryPoursToCopper(Found: TInterfaceList);
+var
+    Poly    : IPCB_Polygon;
+    Copper  : IPCB_Primitive;
+    GroupIt : IPCB_GroupIterator;
+    Listed  : TStringList;
+    Poured  : Boolean;
+    i       : Integer;
+begin
+    Listed := TStringList.Create;
+    try
+        Listed.Sorted := True;
+        for i := 0 to Found.Count - 1 do
+        begin
+            Copper := Found.Items[i];
+            Listed.Add(IntToStr(Copper.I_ObjectAddress));
+        end;
+        // What is added goes to the end, behind the ones still to look at
+        for i := Found.Count - 1 downto 0 do
+        begin
+            Copper := Found.Items[i];
+            if Copper.ObjectId <> ePolyObject then Continue;
+            Poly := Copper;
+            Poured := False;
+            GroupIt := Poly.GroupIterator_Create;
+            GroupIt.AddFilter_ObjectSet(MkSet(eRegionObject, eTrackObject, eArcObject));
+            Copper := GroupIt.FirstPCBObject;
+            while Copper <> nil do
+            begin
+                Poured := True;
+                if Listed.IndexOf(IntToStr(Copper.I_ObjectAddress)) < 0 then
+                begin
+                    Listed.Add(IntToStr(Copper.I_ObjectAddress));
+                    Found.Add(Copper);
+                end;
+                Copper := GroupIt.NextPCBObject;
+            end;
+            Poly.GroupIterator_Destroy(GroupIt);
+            if Poured then Found.Delete(i);
+        end;
+    finally
+        Listed.Free;
+    end;
+end;
+
 // which_rule: of the objects in Many keep the one nearest to One, edge to
 // edge. A copper pour answers one expression with several regions, and the
 // one the DRC tests against One is the nearest.
@@ -6114,6 +6163,12 @@ begin
         begin
             Result := 'ERROR: Altium could not evaluate the expression: ' + Err;
             Exit;
+        end;
+        // polygon_connect is a rule about the pour as a whole
+        if (not Unary) and (Kind <> eRule_PolygonConnectStyle) then
+        begin
+            QueryPoursToCopper(A);
+            QueryPoursToCopper(B);
         end;
         QueryKeepInArea(Board, A, AreaA);
         QueryKeepInArea(Board, B, AreaB);

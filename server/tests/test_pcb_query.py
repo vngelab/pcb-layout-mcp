@@ -141,6 +141,7 @@ class RuleKindTest(unittest.TestCase):
         self.assertIn("nearest to object_a", note)
         self.assertIn("object_a matched 4", nearest_note({"object_a_nearest_of": 4}))
 
+        self.assertIn("regions it poured", note)
 
 class FakeUser32:
     """EnumWindows over a set of windows; records whose text was asked for."""

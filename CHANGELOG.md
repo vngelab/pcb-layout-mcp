@@ -11,5 +11,5 @@ Based on upstream altium-mcp v0.8.1.
 - `get_pcb_rules`, `query_objects` and `objects_in_area` take `out_file`. The full result goes to that JSON file and the reply is a short summary.
 - `delete_pcb_objects`, `modify_pcb_objects` and `place_copper` take `non_copper` to work on tracks, arcs, fills and regions on the Keep-Out Layer and mechanical layers. `modify_pcb_objects` also takes `move_mils` to move the matched objects, copper included, by an offset.
 - With `non_copper`, objects that `place_copper` draws on the Keep-Out Layer are real keepouts, the same as Place > Keepout makes. So are objects that `modify_pcb_objects` moves there.
-- `which_rule` accepts a pair where one side matches several objects (up to 200) and takes the nearest one, so you can ask about a via against a copper pour made of several regions.
+- `which_rule` accepts a pair where one side matches several objects (up to 200) and takes the nearest one, so you can ask about a via against a copper pour. The pour counts as the regions it poured, not as its outline.
 - `place_copper` and `place_polygon_pour` close the outline of a polygon pour. Before, the outline of a selected pour could run to the board origin.
