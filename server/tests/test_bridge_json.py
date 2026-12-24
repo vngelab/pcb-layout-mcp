@@ -53,6 +53,35 @@ class RoutePathTest(unittest.TestCase):
         self.assertEqual((out["tracks"], out["vias"]), ([], []))
         self.assertIn("plan", out)
 
+    def test_corner_radius(self):
+        sent = {}
+
+        async def fake(command, params, timeout=None):
+            sent.update(params)
+            return {"created": ["track|Top Layer|SIG||0|0|800000|0|60000|0",
+                                "arc|Top Layer|SIG||800000|200000|200000|270000|0|60000|0"], "violations": []}, ""
+        with mock.patch.object(main, "_bridge_json", fake):
+            out = json.loads(asyncio.run(main.route_path(None, net="SIG", start=[0, 0], corner_radius=20,
+                                                         waypoints=[[100, 0], [100, 100]])))
+        self.assertTrue(out["success"])
+        self.assertEqual(sent["tracks"], "")
+        # width 0: from the board's rule, for the arc as for the tracks
+        self.assertEqual(sent["pieces"].split("~"), ["T|Top Layer|0|0|0|800000|0|SIG",
+                                                     "A|Top Layer|0|800000|200000|200000|270000|0|SIG",
+                                                     "T|Top Layer|0|1000000|200000|1000000|1000000|SIG"])
+        self.assertEqual([a["radius"] for a in out["arcs"]], [20])
+        self.assertNotIn("smaller_corners", out)
+
+    def test_without_a_radius_nothing_changes(self):
+        out, _ = route({}, net="SIG", start=[0, 0], waypoints=[[100, 0], [100, 100]], dry_run=True)
+        self.assertEqual(len(out["tracks"]), 2)
+        self.assertNotIn("arcs", out)
+
+    def test_negative_radius(self):
+        out, asked = route({}, net="SIG", start=[0, 0], waypoints=[[100, 0]], corner_radius=-1)
+        self.assertFalse(out["success"])
+        self.assertEqual(asked, [])
+
     def test_undo_needs_the_check(self):
         out, asked = route({}, net="SIG", start=[0, 0, "Top Layer"], waypoints=[[150, 0]], check=False,
                            undo_on_violation=True)

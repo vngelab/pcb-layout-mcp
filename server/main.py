@@ -6605,8 +6605,8 @@ async def objects_in_area(ctx: Context, bbox: list, layers: list = None, kinds: 
 @_tool()
 async def route_path(ctx: Context, net: str, start, waypoints: list, layer: str = "", width: float = 0,
                      via_size: float = 0, via_hole: float = 0, via_span: str = "through",
-                     diagonal_first: bool = False, corner_chamfer: float = 0, unit: str = "mil",
-                     check: bool = True, undo_on_violation: bool = False, dry_run: bool = False,
+                     diagonal_first: bool = False, corner_chamfer: float = 0, corner_radius: float = 0,
+                     unit: str = "mil", check: bool = True, undo_on_violation: bool = False, dry_run: bool = False,
                      allow_via_in_pad: bool = False, allow_other_net: bool = False,
                      board_path: str = "") -> str:
     """
@@ -6615,7 +6615,8 @@ async def route_path(ctx: Context, net: str, start, waypoints: list, layer: str 
 
     Every segment is exactly 0, 45 or 90 degrees: between two waypoints not
     in line the route takes a straight leg and a 45 degree diagonal (as
-    route_track). A waypoint with another layer than the current one puts
+    route_track); with corner_radius the corners are arcs instead, as on
+    flexible boards. A waypoint with another layer than the current one puts
     a via at that waypoint and the route goes on in that layer.
 
     The new tracks and vias are then checked like check_objects_drc (own
@@ -6648,7 +6649,16 @@ async def route_path(ctx: Context, net: str, start, waypoints: list, layer: str 
             the two layers it joins).
         diagonal_first (bool): Diagonals at the start of each stretch.
         corner_chamfer (float): Cut right-angle corners with 45 degree
-            segments of this length (in unit).
+            segments of this length (in unit). Not used with corner_radius.
+        corner_radius (float): Turn every corner in an arc of this radius,
+            measured on the centre line of the track, in unit; 0 (default)
+            leaves the corners straight. Where a segment is too short the
+            arc gets the largest radius that fits, down to half the track
+            width, and the corner is listed under smaller_corners (radius 0:
+            left sharp). An arc cuts the corner, so the track does not pass
+            exactly through a waypoint [x, y] it turns at. It does pass
+            through the vias of the route and through pads and vias given by
+            name or ref: a corner at one of those stays sharp.
         unit (str): "mil" (default) or "mm".
         check (bool): Check the new copper (default True).
         undo_on_violation (bool): Remove the route again when the check
@@ -6664,8 +6674,8 @@ async def route_path(ctx: Context, net: str, start, waypoints: list, layer: str 
 
     Returns:
         str: JSON with the tracks and vias added (with refs for
-             drag_copper and check_objects_drc), the violations, and whether
-             the route was removed again.
+             drag_copper and check_objects_drc), with corner_radius also the
+             arcs, the violations, and whether the route was removed again.
     """
     import pcb_geometry as geo
 
@@ -6690,7 +6700,9 @@ async def route_path(ctx: Context, net: str, start, waypoints: list, layer: str 
             raise ValueError("give at least one waypoint")
         sizes = {"width": str(geo.to_coord(width, unit)), "via_size": str(geo.to_coord(via_size, unit)),
                  "via_hole": str(geo.to_coord(via_hole, unit))}
-        chamfer = geo.to_coord(corner_chamfer, unit)
+        chamfer, radius = geo.to_coord(corner_chamfer, unit), geo.to_coord(corner_radius, unit)
+        if radius < 0:
+            raise ValueError("corner_radius cannot be negative")
     except (TypeError, ValueError) as e:
         return json.dumps({"success": False, "error": str(e)})
     refs = [p[1] for p in pts if p[0] == "ref"]
@@ -6716,7 +6728,8 @@ async def route_path(ctx: Context, net: str, start, waypoints: list, layer: str 
         # A last pad reached on another layer was allowed above (allow_via_in_pad):
         # its via leads into the pad
         tracks, vias = routing.plan_path((resolved[0][0], resolved[0][1], first_layer), resolved[1:],
-                                         diagonal_first, chamfer, via_span, end_in_pad=pts[-1][0] == "ref")
+                                         diagonal_first, 0 if radius else chamfer, via_span,
+                                         end_in_pad=pts[-1][0] == "ref")
     except ValueError as e:
         return json.dumps({"success": False, "error": str(e)})
     # Every layer named is checked by Altium, not only those that get copper
@@ -6724,14 +6737,27 @@ async def route_path(ctx: Context, net: str, start, waypoints: list, layer: str 
     k = geo.unit_factor(unit)
     plan = {"tracks": [[t[0]] + [round(v / k, 4) for v in t[1:]] for t in tracks],
             "vias": [[round(v[0] / k, 4), round(v[1] / k, 4), v[2], v[3]] for v in vias]}
+    copper = {"tracks": "~".join("|".join(str(v) for v in t) for t in tracks)}
+    if radius:
+        keep = {(v[0], v[1]) for v in vias} | {(at[1], at[2]) for at in located.values()}
+        pieces, smaller = routing.round_tracks(tracks, radius, int(sizes["width"]), keep)
+        plan["tracks"] = [[layer_name] + [round(v / k, 4) for v in t["from"] + t["to"]]
+                          for layer_name, t in pieces if t["kind"] == "track"]
+        plan["arcs"] = [{"layer": layer_name, "center": [round(v / k, 4) for v in a["center"]],
+                         "radius": round(a["radius"] / k, 4), "start_angle": a["start_angle"],
+                         "end_angle": a["end_angle"]} for layer_name, a in pieces if a["kind"] == "arc"]
+        if smaller:
+            plan["smaller_corners"] = [{"at": [round(v / k, 4) for v in c["at"]], "radius": round(c["radius"] / k, 4)}
+                                       for c in smaller]
+        copper = {"tracks": "", "pieces": "~".join(r for layer_name, piece in pieces
+                                                   for r in diff_pair.piece_records([piece], layer_name, net))}
     if not tracks and not vias:
         return json.dumps({"success": False, "error": "the waypoints are all the same point"})
     if dry_run:
         return json.dumps({"success": True, "dry_run": True, "unit": unit, **plan,
                            **({"warnings": warnings} if warnings else {})}, indent=1)
     result, error = await _bridge_json("geometry", {
-        "geometry": "route", "net": net,
-        "tracks": "~".join("|".join(str(v) for v in t) for t in tracks),
+        "geometry": "route", "net": net, **copper,
         "vias": "~".join("|".join(str(v) for v in via) for via in vias),
         "layers": "~".join(named_layers),
         **sizes, "check": "true" if check else "false",
@@ -6744,6 +6770,10 @@ async def route_path(ctx: Context, net: str, start, waypoints: list, layer: str 
              "tracks": [o for o in created if o and o["kind"] == "track"],
              "vias": [o for o in created if o and o["kind"] == "via"],
              "pairs_checked": result.get("pairs_checked")}
+    if radius:
+        reply["arcs"] = [o for o in created if o and o["kind"] == "arc"]
+        if plan.get("smaller_corners"):
+            reply["smaller_corners"] = plan["smaller_corners"]
     reply["violations"], pour = geo.split_pour_violations(geo.describe_violations(result, unit))
     if pour:
         reply["pour_violations"] = pour
@@ -6752,6 +6782,7 @@ async def route_path(ctx: Context, net: str, start, waypoints: list, layer: str 
     if result.get("removed_again"):
         # Nothing was added: no refs to copper that is not there, only the plan
         reply.update({"success": False, "removed_again": True, "tracks": [], "vias": [], "plan": plan,
+                      **({"arcs": []} if radius else {}),
                       "note": "The route broke a rule and was taken off again (undo_on_violation)."})
     if warnings:
         reply["warnings"] = warnings

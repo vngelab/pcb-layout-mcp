@@ -44,8 +44,8 @@ DIRS = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)]
 EXITS = {"right": 0, "up": 2, "left": 4, "down": 6}
 # Cost of a turn of 0, 45 or 90 degrees; sharper ones are not routed
 TURN_COST = {0: 0, 1: 1, 2: 4}
-# An arc starts this many radii before a corner of 45 or 90 degrees
-TANGENT = {1: math.tan(math.pi / 8), 2: 1.0}
+# An arc starts this many radii before a corner of 45, 90 or 135 degrees
+TANGENT = {1: math.tan(math.pi / 8), 2: 1.0, 3: math.tan(3 * math.pi / 8)}
 # A right angle is cut this many pair pitches from the corner by default
 CHAMFER_PITCHES = 3
 # A waypoint (or the axis of the end pads) this close to a straight line from
@@ -393,11 +393,11 @@ def _line_pieces(path: List[tuple], width: int) -> List[dict]:
         arc = None
         if i in inner and fixed[i]:
             arc = bend
-        elif i in inner:
+        elif i in inner and bend:
             r = math.floor(taken[i] / TANGENT[turns[i]])
             # Under half the width the inside of the corner stays sharp
-            if bend and 2 * r >= width:
-                arc = _round_corner(b, d, legs[i + 1][2], r, [(b, r)], width)[0]
+            if 2 * r >= width:
+                arc = {**_round_corner(b, d, legs[i + 1][2], r, [(b, r)], width)[0], "corner": b}
         to = arc["from"] if arc else b
         between_arcs = arc and pieces and pieces[-1]["kind"] == "arc"
         if _dot(_sub(to, at), DIRS[d]) > 0 and not (between_arcs and math.dist(at, to) <= SNAP):
@@ -410,6 +410,27 @@ def _line_pieces(path: List[tuple], width: int) -> List[dict]:
             # An arc that takes all of the last leg ends on the pad
             pieces[-1]["to"] = at = to
     return pieces
+
+
+def round_path(points: List[Point], radius: int, width: int, keep: tuple = ()) -> Tuple[List[dict], List[dict]]:
+    """The pieces of a single line through the points, its corners arcs of
+    this radius, and the corners that did not get it: [{"at", "radius"}],
+    radius 0 for one left sharp.
+
+    Every segment between the points is 0, 45 or 90 degrees. Where a segment
+    is too short an arc gets the largest radius that fits, down to half the
+    width. The line keeps going through the points in keep, so a corner there
+    stays sharp, as does a turn straight back."""
+    path = _merge(points)
+    ways = [_direction(a, b) for a, b in zip(path, path[1:])]
+    bends = [None]
+    for corner, d1, d2 in zip(path[1:], ways, ways[1:]):
+        turn = _turn(d1, d2)
+        bends.append(radius * TANGENT[turn] if turn in TANGENT and corner not in keep else None)
+    pieces = _line_pieces(list(zip(path, ways + [None], bends + [None])), width)
+    radii = {piece["corner"]: piece["radius"] for piece in pieces if piece["kind"] == "arc"}
+    return pieces, [{"at": corner, "radius": radii.get(corner, 0)} for corner in path[1:-1]
+                    if radii.get(corner, 0) < radius - SNAP]
 
 
 def _share(a: float, b: float, room: float) -> Tuple[float, float]:

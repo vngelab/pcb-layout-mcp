@@ -8698,6 +8698,7 @@ end;
 function GeoAddPiece(Board: IPCB_Board; Rec: String; PieceNet: IPCB_Net): IPCB_Primitive;
 var
     Prim : IPCB_Primitive;
+    Rule : IPCB_Rule;
 begin
     if GetFieldFromPipeString(Rec, 0) = 'A' then
     begin
@@ -8720,8 +8721,24 @@ begin
     end;
     Prim.Layer := ResolveBoardLayer(Board, GetFieldFromPipeString(Rec, 1));
     Prim.Net := PieceNet;
+    if StrToInt(GetFieldFromPipeString(Rec, 2)) <= 0 then
+    begin
+        if Prim.ObjectId = eArcObject then Prim.LineWidth := MilsToCoord(10) else Prim.Width := MilsToCoord(10);
+    end;
     Board.AddPCBObject(Prim);
     PCBServer.SendMessageToRobots(Board.I_ObjectAddress, c_Broadcast, PCBM_BoardRegisteration, Prim.I_ObjectAddress);
+    if StrToInt(GetFieldFromPipeString(Rec, 2)) <= 0 then
+    begin
+        // From the width rule, as GeoRoute does for a track
+        Rule := Board.FindDominantRuleForObject(Prim, eRule_MaxMinWidth);
+        if Rule <> nil then
+        begin
+            GeoBeginModify(Prim);
+            if Prim.ObjectId = eArcObject then Prim.LineWidth := Rule.FavoredWidth(Prim.Layer)
+            else Prim.Width := Rule.FavoredWidth(Prim.Layer);
+            GeoEndModify(Prim);
+        end;
+    end;
     Result := Prim;
 end;
 
@@ -8729,8 +8746,8 @@ end;
 // Vias 'x|y|layer|layer' per '~'-separated item (internal units from the
 // origin). Pieces are tracks 'T|layer|width|x1|y1|x2|y2|net' and arcs
 // 'A|layer|width|xc|yc|r|a1|a2|net', each with its own width, the angles in
-// thousandths of a degree, counter-clockwise from a1 to a2. Width, ViaSize,
-// ViaHole 0: from the rules. The net and every layer are checked before
+// thousandths of a degree, counter-clockwise from a1 to a2. A piece's width,
+// Width, ViaSize, ViaHole 0: from the rules. The net and every layer are checked before
 // anything is added, so a bad item adds nothing. With Undo, a route that
 // breaks a rule (other than against pour copper) is taken off again before
 // the undo step closes: nothing of it is left, and Ctrl+Z cannot bring it
@@ -8798,8 +8815,8 @@ begin
                     Bad := 'no net ' + GeoFieldsFrom(PieceList[i], GeoPieceNetField(PieceList[i])) + ' on the board';
                 if (GetFieldFromPipeString(PieceList[i], 0) <> 'T') and (GetFieldFromPipeString(PieceList[i], 0) <> 'A') then
                     Bad := 'a piece is a track (T) or an arc (A), not ' + GetFieldFromPipeString(PieceList[i], 0);
-                if StrToIntDef(GetFieldFromPipeString(PieceList[i], 2), 0) <= 0 then
-                    Bad := 'a piece needs a width';
+                if StrToIntDef(GetFieldFromPipeString(PieceList[i], 2), -1) < 0 then
+                    Bad := 'a piece needs a width, or 0 for the one of the rule';
             end;
         for i := 0 to ViaList.Count - 1 do
             if Trim(ViaList[i]) <> '' then

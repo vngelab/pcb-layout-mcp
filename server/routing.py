@@ -13,6 +13,8 @@ import math
 from collections import defaultdict
 from typing import Dict, List, Optional, Tuple
 
+import diff_pair
+
 COORD_PER_MIL = 10000
 
 
@@ -215,6 +217,27 @@ def plan_path(start: Tuple[int, int, str], waypoints: List[Tuple[int, int, Optio
     if len(stretch) > 1:
         tracks += [(layer,) + s for s in route(stretch, diagonal_first, chamfer)]
     return tracks, vias
+
+
+def round_tracks(tracks: List[tuple], radius: int, width: int, keep) -> Tuple[List[tuple], List[dict]]:
+    """plan_path's tracks with their corners rounded: ([(layer, piece)],
+    corners that got a smaller radius or none), pieces and corners as
+    diff_pair.round_path gives them.
+
+    The line goes through the points in keep, its vias among them: a corner
+    there stays sharp. width 0: not known, and arcs go down to a radius of 1
+    mil."""
+    lines: List[Tuple[str, list]] = []
+    for layer, x1, y1, x2, y2 in tracks:
+        if not lines or lines[-1][0] != layer or lines[-1][1][-1] != (x1, y1):
+            lines.append((layer, [(x1, y1)]))
+        lines[-1][1].append((x2, y2))
+    pieces, smaller = [], []
+    for layer, points in lines:
+        found, tight = diff_pair.round_path(points, radius, width or 2 * COORD_PER_MIL, keep)
+        pieces += [(layer, piece) for piece in found]
+        smaller += tight
+    return [(layer, {**piece, "width": width}) for layer, piece in pieces], smaller
 
 
 def resolve_route_points(points: list, located: dict, net: str, layer: str = "",

@@ -2,6 +2,7 @@
 
 Run from server/:  python -m unittest tests.test_routing -v
 """
+import math
 import os
 import random
 import sys
@@ -179,6 +180,102 @@ class PlanPathTest(unittest.TestCase):
         tracks, vias = routing.plan_path((0, 0, "Top Layer"), [(300, 0, "top layer"), (300, 300, "TOP LAYER")])
         self.assertEqual(vias, [])
         self.assertEqual({t[0] for t in tracks}, {"Top Layer"})
+
+
+class RoundTracksTest(unittest.TestCase):
+    """Corners as arcs: route_path's corner_radius."""
+
+    def joined(self, pieces, start, end):
+        """Each piece starts where the one before ends, and every arc leaves
+        and meets the straight parts along them."""
+        at = start
+        for _, piece in pieces:
+            self.assertLessEqual(math.dist(at, piece["from"]), 3)
+            if piece["kind"] == "arc":
+                for p, angle in zip(("from", "to"), self.angles(piece)):
+                    a = math.radians(angle)
+                    on = (piece["center"][0] + piece["radius"] * math.cos(a),
+                          piece["center"][1] + piece["radius"] * math.sin(a))
+                    self.assertLessEqual(math.dist(on, piece[p]), 4)
+            at = piece["to"]
+        self.assertLessEqual(math.dist(at, end), 3)
+
+    @staticmethod
+    def angles(arc):
+        """The arc's angles in the order the line runs through it."""
+        ends = [arc["start_angle"], arc["end_angle"]]
+        a = math.radians(ends[0])
+        first = (arc["center"][0] + arc["radius"] * math.cos(a), arc["center"][1] + arc["radius"] * math.sin(a))
+        return ends if math.dist(first, arc["from"]) < math.dist(first, arc["to"]) else ends[::-1]
+
+    def rounded(self, waypoints, radius=20 * MIL, width=10 * MIL, keep=(), **kw):
+        tracks, vias = routing.plan_path((0, 0, "Top Layer"), waypoints, **kw)
+        return routing.round_tracks(tracks, radius, width, {v[:2] for v in vias} | set(keep))
+
+    def test_corner_of_45_degrees(self):
+        pieces, smaller = self.rounded([(300 * MIL, 100 * MIL, None)])
+        self.assertEqual([p["kind"] for _, p in pieces], ["track", "arc", "track"])
+        arc = pieces[1][1]
+        self.assertEqual((arc["radius"], (arc["end_angle"] - arc["start_angle"]) % 360), (20 * MIL, 45))
+        self.assertAlmostEqual(pieces[0][1]["to"][0], 200 * MIL - 20 * MIL * math.tan(math.pi / 8), delta=2)
+        self.assertEqual(smaller, [])
+        self.joined(pieces, (0, 0), (300 * MIL, 100 * MIL))
+
+    def test_right_angle_and_sharp_turn_back(self):
+        for end, sweep in (((200 * MIL, 200 * MIL), 90), ((50 * MIL, 150 * MIL), 135)):
+            pieces, smaller = self.rounded([(200 * MIL, 0, None), end + (None,)])
+            arc, = [p for _, p in pieces if p["kind"] == "arc"]
+            self.assertEqual((arc["radius"], (arc["end_angle"] - arc["start_angle"]) % 360), (20 * MIL, sweep))
+            self.assertEqual(smaller, [])
+            self.joined(pieces, (0, 0), end)
+
+    def test_short_segment_gets_a_smaller_arc(self):
+        corner = (30 * MIL, 0)
+        pieces, smaller = self.rounded([corner + (None,), (30 * MIL, 200 * MIL, None)], radius=50 * MIL)
+        self.assertEqual(smaller, [{"at": corner, "radius": 30 * MIL}])
+        self.joined(pieces, (0, 0), (30 * MIL, 200 * MIL))
+        pieces, smaller = self.rounded([(4 * MIL, 0, None), (4 * MIL, 200 * MIL, None)], radius=50 * MIL)
+        self.assertEqual([p["kind"] for _, p in pieces], ["track", "track"])
+        self.assertEqual(smaller, [{"at": (4 * MIL, 0), "radius": 0}])
+
+    def test_line_goes_through_vias_and_pads(self):
+        pieces, smaller = self.rounded([(100 * MIL, 0, "Bottom Layer"), (100 * MIL, 100 * MIL, None),
+                                        (200 * MIL, 100 * MIL, None)], keep=[(100 * MIL, 100 * MIL)])
+        self.assertEqual([(layer, p["kind"]) for layer, p in pieces],
+                         [("Top Layer", "track"), ("Bottom Layer", "track"), ("Bottom Layer", "track")])
+        self.assertEqual(smaller, [{"at": (100 * MIL, 100 * MIL), "radius": 0}])
+        # out through a via and back through another at the same point
+        pieces, _ = self.rounded([(100 * MIL, 0, "Bottom Layer"), (100 * MIL, 0, "Top Layer"),
+                                  (100 * MIL, 100 * MIL, None)])
+        self.assertEqual([p["to"] for _, p in pieces], [(100 * MIL, 0), (100 * MIL, 100 * MIL)])
+
+    def test_straight_back_stays_sharp(self):
+        pieces, smaller = self.rounded([(100 * MIL, 0, None), (50 * MIL, 0, None)])
+        self.assertEqual([p["kind"] for _, p in pieces], ["track", "track"])
+        self.assertEqual(smaller, [{"at": (100 * MIL, 0), "radius": 0}])
+
+    def test_width_from_the_rule(self):
+        pieces, _ = self.rounded([(300 * MIL, 100 * MIL, None)], width=0)
+        self.assertEqual({p["width"] for _, p in pieces}, {0})
+        self.assertEqual(len(pieces), 3)
+
+    def test_random_routes_stay_joined(self):
+        rng = random.Random(7)
+        arcs = 0
+        for _ in range(500):
+            points = [(rng.randrange(-300 * MIL, 300 * MIL), rng.randrange(-300 * MIL, 300 * MIL), None)
+                      for _ in range(rng.randint(1, 5))]
+            radius, width = rng.randrange(1, 80 * MIL), rng.randrange(3 * MIL, 20 * MIL)
+            pieces, smaller = self.rounded(points, radius, width, diagonal_first=rng.random() < 0.5)
+            self.joined(pieces, (0, 0), points[-1][:2])
+            for _, piece in pieces:
+                if piece["kind"] == "arc":
+                    arcs += 1
+                    self.assertTrue(width <= 2 * piece["radius"] <= 2 * radius)
+                else:
+                    kind = routing.angle_class(*(b - a for a, b in zip(piece["from"], piece["to"])))[0]
+                    self.assertIn(kind, ("orthogonal", "45"))
+        self.assertGreater(arcs, 500)
 
 
 class ResolvePointsTest(unittest.TestCase):
