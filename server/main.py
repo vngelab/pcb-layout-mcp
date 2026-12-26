@@ -6820,6 +6820,27 @@ def _pair_tolerance(records: list) -> tuple:
     return 0, "0: no matched lengths rule applies to these nets"
 
 
+def _pair_uncoupled(records: list, apart: int, length, loops: bool) -> dict:
+    """How far the two lines run further apart than their gap, for the reply;
+    records are GeoPair's uncoupled ones, the most the differential pair
+    routing rule of each line allows|name."""
+    reply = {"length": length(apart)}
+    limits = [(int(parts[0]), parts[1]) for parts in (record.split("|", 1) for record in records)
+              if len(parts) == 2 and parts[0].isdigit() and int(parts[0]) > 0]
+    if not limits:
+        reply["limit_note"] = "The rule's Max Uncoupled Length was not found, so this is not compared with it."
+        return reply
+    limit, rule = min(limits)
+    reply.update({"limit": length(limit), "rule": rule})
+    if apart > limit:
+        reply["note"] = (f"The lines run further apart than their gap for about {length(apart)}, both lines added up, and rule "
+                         f"{rule} allows {length(limit)} (Max Uncoupled Length). "
+                         + ("Every loop adds to it, and a larger tolerance takes fewer of them. " if loops else "")
+                         + "The violations here do not include this. The batch DRC reports it only when Differential "
+                           "Pairs Routing is on in its Rules To Check.")
+    return reply
+
+
 def _pair_tuning(tuning: dict, length, tolerance: int, source: str, width: int, chosen: bool = False) -> dict:
     """plan_pair's account of the matched lengths for the reply; chosen: with
     tune_at."""
@@ -7001,8 +7022,8 @@ async def route_diff_pair(ctx: Context, start: list, waypoints: list = None, end
     flexible boards. To change layer, place the pair's vias (place_vias) and
     route each layer from or to them.
 
-    The lengths of both lines are returned, and match_lengths makes them
-    equal: the shorter line gets loops next to the place where the lengths
+    The lengths of both lines are returned, and match_lengths brings them
+    within the tolerance: the shorter line gets loops next to the place where the lengths
     part (the pads at one end, or a corner), on the side away from the other
     line, so the gap never gets smaller. The copper on both sides of a loop
     is at least 4 track widths apart, and so are the loops and the rest of
@@ -7045,8 +7066,10 @@ async def route_diff_pair(ctx: Context, start: list, waypoints: list = None, end
             its sharp corners. Refused when a corner of the pair has no
             room for the radius. Not together with corner_chamfer. The loops
             of match_lengths get arcs up to this radius too.
-        match_lengths (bool): Lengthen the shorter line until both are equal
-            to 0.1 mil. Default False. The loops lie within 15 mm of line
+        match_lengths (bool): Lengthen the shorter line until the lengths
+            differ by less than the tolerance (by at most 0.9 of it), and no
+            further: in every loop the lines are apart. Default False. The
+            loops lie within 15 mm of line
             from where the lengths part, or where there is no room for them,
             as near to it as there is, with a note; they are then as few,
             as high and as short as the limits under tune_height allow, to
@@ -7056,7 +7079,9 @@ async def route_diff_pair(ctx: Context, start: list, waypoints: list = None, end
         tolerance (float): No loops are added when the lengths differ by no
             more than this, in unit. 0 (default) takes the tolerance of the
             board's matched lengths rule for these nets when it compares the
-            two lines of a pair, and otherwise always matches.
+            two lines of a pair, and otherwise makes the lengths equal to
+            0.1 mil. Give a small one, 1 mil, to match closer than the rule
+            asks; that takes more loops.
         tune_height (float): The greatest height of a loop, in unit. As few
             loops as possible are used, all of the same height, which may be
             up to 1% over this when that saves a loop. 0 (default) uses low
@@ -7104,7 +7129,11 @@ async def route_diff_pair(ctx: Context, start: list, waypoints: list = None, end
              length, tracks and, with corner_radius, arcs (center, radius,
              start_angle, end_angle, width, as place_copper takes them;
              counter-clockwise); length_difference (P less N, with the loops
-             in it); start_converge and end_converge (length of the 45 degree
+             in it); uncoupled: length (how far the lines run further apart
+             than their gap, both lines added up as Altium's rule check does,
+             to a few percent and for this stretch only), limit and rule (Max
+             Uncoupled Length of the pair's routing rule), and a note when it
+             is over the limit; start_converge and end_converge (length of the 45 degree
              part at the pads); and the violations as in route_path. With
              match_lengths also tuning: loops (how many, 0 with a note when
              none were needed), line (the shorter one), tolerance and where it
@@ -7279,6 +7308,9 @@ async def route_diff_pair(ctx: Context, start: list, waypoints: list = None, end
         if arcs:
             reply[name]["arcs"] = arcs
     reply["length_difference"] = length(plan["p_length"] - plan["n_length"])
+    reply["uncoupled"] = _pair_uncoupled(
+        result.get("uncoupled", []), diff_pair.uncoupled_length(plan, [(w, g)] + [(c["width"], c["gap"]) for c in changes]),
+        length, bool(plan.get("tuning", {}).get("loops")))
     reply["start_converge"] = length(plan["start_converge"])
     if end:
         reply["end_converge"] = length(plan["end_converge"])

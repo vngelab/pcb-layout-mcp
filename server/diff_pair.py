@@ -76,6 +76,12 @@ LOOP_REACH = 5905511
 HEIGHT_SLACK = 1.01
 # Lines this close in length (0.1 mil) are equal
 EQUAL = 1000
+# Loops are added until the lengths differ by this part of the tolerance
+TOLERANCE_KEPT = 0.9
+# The lines are coupled where they are at their gap, give or take this much
+# (0.1 mil: arcs are measured as chords), looked at in steps of 0.5 mil
+COUPLED = 1000
+COUPLED_STEP = 5000
 # A change of width is made in this many steps
 TAPER_STEPS = 10
 # The layer stack is looked at up to 5 mm to either side of a change of
@@ -476,13 +482,15 @@ def _apart(s: Tuple[int, int, int, int], t: Tuple[int, int, int, int]) -> float:
     """The least distance between two segments."""
     if _cross_over(s, t):
         return 0
-
-    def to(p, a, b):
-        d = _sub(b, a)
-        k = max(0, min(1, _dot(_sub(p, a), d) / (_dot(d, d) or 1)))
-        return math.dist(p, (a[0] + k * d[0], a[1] + k * d[1]))
     a, b, c, d = s[:2], s[2:], t[:2], t[2:]
-    return min(to(a, c, d), to(b, c, d), to(c, a, b), to(d, a, b))
+    return min(_from_line(a, c, d), _from_line(b, c, d), _from_line(c, a, b), _from_line(d, a, b))
+
+
+def _from_line(p: Point, a: Point, b: Point) -> float:
+    """The distance from a point to the segment from a to b."""
+    d = _sub(b, a)
+    k = max(0, min(1, _dot(_sub(p, a), d) / (_dot(d, d) or 1)))
+    return math.dist(p, (a[0] + k * d[0], a[1] + k * d[1]))
 
 
 class _Loop:
@@ -779,8 +787,9 @@ class _Tuning:
 def _match_lengths(plan: dict, runs: List[tuple], p_left: bool, width: int, pitch: int, radius: int,
                    tolerance: int = 0, height: int = 0, at: Optional[Point] = None,
                    sizes: Optional[List[Tuple[int, int]]] = None) -> None:
-    """Loops for the shorter line of a plan until it is as long as the other,
-    and what was done as plan["tuning"]. sizes has the (width, pitch) of each
+    """Loops for the shorter line of a plan until its length is within the
+    tolerance of the other's, or without one until it is as long, and what
+    was done as plan["tuning"]. sizes has the (width, pitch) of each
     run where they are not all the same."""
     lengths = {name: _length(plan[f"{name}_pieces"]) for name in "pn"}
     name, other = sorted("pn", key=lengths.get)
@@ -811,6 +820,11 @@ def _match_lengths(plan: dict, runs: List[tuple], p_left: bool, width: int, pitc
     if missing < smallest.gain:
         tuning.update({"reason": "small", "least": round(smallest.gain), "least_height": round(smallest.height)})
         return
+    # What the tolerance allows stays: in every loop the lines are apart, so none is
+    # added that is not needed. But one is never lower than a loop should be
+    usual = min((_Loop(min(LOOP_SIDE * size[0] / math.sqrt(2), (LOOP_GAP - 1) * size[1], highest(size)), size[0], radius)
+                 for size in nearest), key=lambda loop: loop.gain)
+    short, missing = missing, min(missing, max(missing - TOLERANCE_KEPT * tolerance, usual.gain, smallest.gain))
 
     def tried(size, most, top):
         """The numbers of loops to try, in order: first the most that have
@@ -866,7 +880,7 @@ def _match_lengths(plan: dict, runs: List[tuple], p_left: bool, width: int, pitc
     else:
         size = max(nearest)
         raise PairError(_no_room_to_match(
-            name, missing, size, highest(size), fewest(size, LOOP_TOPS[-1]),
+            name, short, missing, size, highest(size), fewest(size, LOOP_TOPS[-1]),
             None if at else line.point(sum(place) / 2), lay, lambda gain: sized(size, gain, LOOP_TOPS[-1])))
 
     # Every loop is a whole number of units high; the last one makes up for the rounding
@@ -875,7 +889,7 @@ def _match_lengths(plan: dict, runs: List[tuple], p_left: bool, width: int, pitc
     rest = missing - (_length(line.with_loops(laid[:-1])) - line.length)
     guess, unit = _loop_adding(rest, w, radius, top).height, 1 / math.hypot(*DIRS[straight["d"]])
     pieces = min((line.with_loops(laid[:-1] + [(straight, start, _Loop(guess + i * unit, w, radius, top))])
-                  for i in range(-3, 4)), key=lambda made: abs(_length(made) - lengths[other]))
+                  for i in range(-3, 4)), key=lambda made: abs(_length(made) - lengths[name] - missing))
     plan[f"{name}_pieces"] = pieces
 
     ends = []
@@ -897,10 +911,45 @@ def _match_lengths(plan: dict, runs: List[tuple], p_left: bool, width: int, pitc
         tuning["width"] = max(line.width(straight) for straight, _, _ in laid)
 
 
-def _no_room_to_match(name: str, missing: float, size: Tuple[int, int], height: float, fewest: int,
+def uncoupled_length(plan: dict, sizes: List[Tuple[int, int]]) -> int:
+    """The length of both lines, added up, over which they are further apart
+    than their gap. sizes has the (width, gap)s of the pair."""
+    gaps: dict = {}
+    for width, gap in sizes:
+        gaps[width] = max(gap, gaps.get(width, 0))
+    widest = max(gaps.values())
+    lines = [[(chord, piece["width"]) for piece in plan[f"{name}_pieces"] for chord in _chords(piece, 5)]
+             for name in "pn"]
+
+    def apart(a, b, beside):
+        """What of the segment from a to b is further away than the gap. The
+        distance to another segment is greatest at one of its ends."""
+        whole = math.dist(a, b)
+        middle = ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)
+        away = [(_from_line(middle, *other) - limit, other, limit) for other, limit in beside]
+        # Only these reach any of it
+        beside = [(other, limit) for off, other, limit in away if off <= whole / 2]
+        if not beside:
+            return whole
+        if any(max(_from_line(a, *other), _from_line(b, *other)) <= limit for other, limit in beside):
+            return 0
+        if whole <= COUPLED_STEP:
+            return whole if min(off for off, _, _ in away) > 0 else 0
+        return apart(a, middle, beside) + apart(middle, b, beside)
+
+    total = 0
+    for line, other in (lines, lines[::-1]):
+        for chord, width in line:
+            gap = gaps.get(width, widest)
+            total += apart(chord[:2], chord[2:], [((o[:2], o[2:]), gap + (width + w) / 2 + COUPLED) for o, w in other])
+    return round(total)
+
+
+def _no_room_to_match(name: str, short: float, missing: float, size: Tuple[int, int], height: float, fewest: int,
                       where: Optional[Point], lay, sized) -> str:
-    """Why the loops do not fit, and the height that would. where is None
-    when tune_at chose the place."""
+    """Why the loops do not fit, and the height that would. The line is short
+    by so much, of which missing has to be added; where is None when tune_at
+    chose the place."""
     def mil(v):
         return f"{v / 10000:.6g}"
 
@@ -909,9 +958,10 @@ def _no_room_to_match(name: str, missing: float, size: Tuple[int, int], height: 
     room = f"has room for {fits} loop{'s' if fits > 1 else ''}" if fits else "has no room for a loop"
     place = ("the straight part nearest to tune_at" if where is None else
              f"the pair, whose lengths part at {mil(where[0])}, {mil(where[1])} mil,")
-    message = (f"not enough room to match the lengths: line {name.upper()} is {mil(round(missing))} mil shorter, and "
+    message = (f"not enough room to match the lengths: line {name.upper()} is {mil(round(short))} mil shorter, and "
                f"{place} {room} {mil(height)} mil high. "
-               f"{mil(round(missing - fits * loop.gain))} mil would still be missing. ")
+               f"{mil(round(missing - fits * loop.gain))} mil would still be missing"
+               f"{' to be within the tolerance' if missing < short else ''}. ")
     for count in range(fits, 0, -1):
         higher = sized(missing / count)
         if len(lay(missing / count, count, high_too=True)) == count:
@@ -954,7 +1004,8 @@ def plan_pair(start: dict, waypoints: List[Point], end: Optional[dict], width: i
     right angle; with radius every corner is an arc instead, of that radius
     on the centre line. match, {"tolerance", "height", "at"}, each of them
     optional, lengthens the shorter line with loops unless the lengths differ
-    by no more than the tolerance: loops as near as there is room to where the
+    by no more than the tolerance, and only until they are within it (within
+    TOLERANCE_KEPT of it): loops as near as there is room to where the
     lengths part, or on the straight nearest to the point at. With height the fewest loops up to
     that high; without, ones that keep the lines within twice their gap in the
     loops, or where those do not fit fewer ones up to 3 times, and then ones

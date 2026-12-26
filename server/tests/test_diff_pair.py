@@ -428,7 +428,10 @@ class MatchLengthsTest(unittest.TestCase):
             self.assertEqual(plan[f"{name}_pieces"], plain[f"{name}_pieces"])
             return plan
         line, beside, old = plan[f"{name}_pieces"], plan[f"{other}_pieces"], plain[f"{name}_pieces"]
-        self.assertAlmostEqual(self.length(line), self.length(beside), delta=1000)
+        # Within nine tenths of the tolerance, and no further than one loop takes it
+        left = self.length(beside) - self.length(line)
+        self.assertGreaterEqual(left, -1000)
+        self.assertLessEqual(left, 0.9 * match.get("tolerance", 0) + 1000)
         self.assertEqual(plan[name], [s["from"] + s["to"] for s in line if s["kind"] == "track"])
         self.assertAlmostEqual(plan[f"{name}_length"], self.length(line), delta=1)
         self.assertAlmostEqual(tuning["added"], self.length(line) - self.length(old), delta=1)
@@ -657,6 +660,27 @@ class MatchLengthsTest(unittest.TestCase):
             self.assertEqual(bool(plan["tuning"]["loops"]), loops)
             self.assertEqual(plan["tuning"].get("reason"), None if loops else "tolerance")
 
+    def test_no_more_loops_than_the_tolerance_takes(self):
+        def loops(by, tolerance, **more):
+            tuning = self.matched(self.staggered(by), mils((900, 25)), tolerance=round(tolerance * MIL), **more)["tuning"]
+            return tuning["loops"], round(tuning["added"] / MIL, 1)
+
+        # 0.1 mil over the tolerance: one loop, with sides 1.5 widths long
+        self.assertEqual(loops(20.1, 20), (1, 4.4))
+        self.assertEqual(loops(20, 0)[1], 20)
+        # What is over nine tenths of it
+        self.assertEqual(loops(30, 20)[1], 12)
+        self.assertLess(loops(30, 20)[0], loops(30, 0)[0])
+        self.assertEqual(loops(30, 20, radius=20 * MIL)[1], 12)
+        # Never longer than the other line
+        self.assertEqual(loops(3.5, 1), (1, 3.5))
+
+    def test_no_room_says_what_the_tolerance_takes(self):
+        with self.assertRaises(diff_pair.PairError) as raised:
+            self.matched(self.staggered(60), mils((130, 25)), tolerance=20 * MIL)
+        self.assertIn("is 60 mil shorter", str(raised.exception))
+        self.assertIn("would still be missing to be within the tolerance", str(raised.exception))
+
     def test_less_than_the_smallest_loop_adds_is_left(self):
         # sides of one width: 3.54 mil high, 2.93 mil more line
         plan = self.matched(self.staggered(2.9), mils((900, 25)))
@@ -713,6 +737,47 @@ class MatchLengthsTest(unittest.TestCase):
 
 def mm(v):
     return round(v / 0.0254 * MIL)
+
+
+class UncoupledLengthTest(unittest.TestCase):
+    W, G = 5 * MIL, 7 * MIL
+
+    def apart(self, plan, sizes=None):
+        return diff_pair.uncoupled_length(plan, sizes or [(self.W, self.G)]) / MIL
+
+    @staticmethod
+    def lines(p, n, width=5 * MIL):
+        return {f"{name}_pieces": [{"kind": "track", "width": width, "from": a, "to": b} for a, b in zip(line, line[1:])]
+                for name, line in (("p", mils(*p)), ("n", mils(*n)))}
+
+    def test_only_what_is_further_apart_than_the_gap_counts(self):
+        straight = [(0, 0), (1000, 0)]
+        self.assertEqual(self.apart(self.lines([(0, 12), (1000, 12)], straight)), 0)
+        self.assertAlmostEqual(self.apart(self.lines([(0, 13), (1000, 13)], straight)), 2000, delta=0.01)
+        # One line runs on alone: from 100 mil on, but for the bit still 12 mil from the end of the other
+        self.assertAlmostEqual(self.apart(self.lines([(0, 12), (100, 12)], straight)), 900, delta=3)
+        # A step of 10 mil away and back again, 200 mil long, seen from both lines
+        step = [(0, 12), (400, 12), (410, 22), (590, 22), (600, 12), (1000, 12)]
+        self.assertAlmostEqual(self.apart(self.lines(step, straight)), 180 + 2 * 14.14 + 200, delta=8)
+
+    def test_loops_add_to_it(self):
+        start = MatchLengthsTest.staggered(20)
+        plain, one, all_of_them = (diff_pair.plan_pair(start, mils((900, 25)), None, self.W, self.G, match=match)
+                                   for match in (None, {"tolerance": 19 * MIL}, {}))
+        self.assertEqual(one["tuning"]["loops"], 1)
+        self.assertGreater(self.apart(one), self.apart(plain) + 20)
+        self.assertGreater(self.apart(all_of_them), self.apart(one) + 20 * (all_of_them["tuning"]["loops"] - 1))
+
+    def test_a_corner_with_arcs_is_coupled(self):
+        def pair(*way):
+            return diff_pair.plan_pair(end((0, 6), (0, -6), (5 * MIL, 5 * MIL, 0)), mils(*way), None, self.W, self.G,
+                                       radius=40 * MIL)
+        self.assertLess(self.apart(pair((400, 0), (400, 400))), 1)
+
+    def test_every_width_has_its_gap(self):
+        wide = self.lines([(0, 18), (1000, 18)], [(0, 0), (1000, 0)], 8 * MIL)
+        self.assertEqual(self.apart(wide, [(self.W, self.G), (8 * MIL, 10 * MIL)]), 0)
+        self.assertGreater(self.apart(wide, [(self.W, 10 * MIL), (8 * MIL, 7 * MIL)]), 1900)
 
 
 class WidthChangesTest(unittest.TestCase):
@@ -1098,12 +1163,43 @@ class RouteDiffPairTest(unittest.TestCase):
             self.assertIn(said, reply["tuning"]["tolerance_from"])
             self.assertEqual(reply["tuning"]["tolerance"], 10 if "Tight" in said else 0)
             self.assertGreater(reply["tuning"]["loops"], 0)
-            self.assertLessEqual(abs(reply["length_difference"]), 0.1)
+            # Up to nine tenths of the tolerance stay
+            self.assertAlmostEqual(reply["length_difference"], 9 if "Tight" in said else 0, delta=0.1)
         # A tolerance given is used, and the rule not read
         reply, sent = tuning(None, tolerance=22)
         self.assertNotIn("matched", sent[0])
         self.assertEqual((reply["tuning"]["loops"], reply["tuning"]["tolerance"]), (0, 22))
         self.assertIn("parameter", reply["tuning"]["tolerance_from"])
+
+    def test_uncoupled_length_and_its_limit(self):
+        ask = {"start": ["J1-1", "J1-2"], "waypoints": [[900, 25]], "dry_run": True}
+
+        def uncoupled(limits, **kwargs):
+            answer = {**self.pads(), "matched": ["", ""]}
+            answer["located"][0] = answer["located"][0].replace("pad|0|", f"pad|{-20 * MIL}|")
+            if limits is not None:
+                answer["uncoupled"] = limits
+            reply, _ = self.call({"pair": answer}, **{**ask, **kwargs})
+            self.assertTrue(reply["success"], reply)
+            return reply["uncoupled"]
+
+        plain = uncoupled([f"{500 * MIL}|DiffPairs"] * 2)
+        self.assertEqual((plain["limit"], plain["rule"]), (500, "DiffPairs"))
+        self.assertGreater(plain["length"], 0)
+        self.assertNotIn("note", plain)
+        loops = uncoupled([f"{500 * MIL}|DiffPairs", f"{100 * MIL}|Tight|er"], match_lengths=True)
+        self.assertGreater(loops["length"], plain["length"])
+        self.assertEqual((loops["limit"], loops["rule"]), (100, "Tight|er"))
+        for said in (str(loops["length"]), "allows 100", "larger tolerance", "Rules To Check"):
+            self.assertIn(said, loops["note"])
+        # Too long without loops too, but then they are not the reason
+        self.assertNotIn("tolerance", uncoupled([f"{MIL}|DiffPairs"] * 2)["note"])
+        self.assertEqual(uncoupled([f"{12.7 / 0.0254 * MIL:.0f}|DiffPairs"] * 2, unit="mm",
+                                   waypoints=[[22.86, 0.635]])["limit"], 12.7)
+        for limits in (None, ["", ""], ["unread", "unread"], ["0|DiffPairs"] * 2):
+            reply = uncoupled(limits)
+            self.assertNotIn("limit", reply)
+            self.assertIn("not found", reply["limit_note"])
 
     def test_match_lengths_reply_and_copper(self):
         answer = {**self.pads(), "matched": ["", ""]}

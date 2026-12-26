@@ -8443,21 +8443,23 @@ end;
 // of the differential pair rule Altium applies to a track of that net there
 // ('' when there is none). A board can have several such rules, one for each
 // impedance. As in net_rules, the rule is looked up for a probe track off
-// the board that is removed straight after.
+// the board that is removed straight after. uncoupled has the rule's Max
+// Uncoupled Length|name for each of the two: '' when there is no rule,
+// 'unread' when reading it failed.
 // With Matched, matched has one tolerance|within|delay|name for each of the
 // two nets, of the matched lengths rule Altium applies to that track: within
 // is 1 when the rule compares the two nets of a pair, delay 1 when its
 // tolerance is a time. '' when there is no rule, 'unread' when reading it failed.
 function GeoPair(Board: IPCB_Board; Refs, LayerName: String; Matched: Boolean): String;
 var
-    List, Items, Rules, Lengths, Props : TStringList;
+    List, Items, Rules, Lengths, Uncoupled, Props : TStringList;
     Prim  : IPCB_Primitive;
     Pad   : IPCB_Pad;
     Via   : IPCB_Via;
     Probe : IPCB_Track;
     Rule  : IPCB_Rule;
     i, L  : Integer;
-    Kind, Rec, RuleRec, LengthRec : String;
+    Kind, Rec, RuleRec, LengthRec, ApartRec : String;
     Reached, Delay : Boolean;
 begin
     L := eNoLayer;
@@ -8474,6 +8476,7 @@ begin
     Items := TStringList.Create;
     Rules := TStringList.Create;
     Lengths := TStringList.Create;
+    Uncoupled := TStringList.Create;
     Props := TStringList.Create;
     try
         List.Text := StringReplace(Refs, '~', #13#10, REPLACEALL);
@@ -8515,6 +8518,7 @@ begin
                 begin
                     RuleRec := '';
                     LengthRec := '';
+                    ApartRec := '';
                     Probe := PCBServer.PCBObjectFactory(eTrackObject, eNoDimension, eCreate_Default);
                     Probe.Layer := L;
                     Probe.Width := 10000;
@@ -8527,7 +8531,15 @@ begin
                     try
                         Rule := Board.FindDominantRuleForObject(Probe, eRule_DifferentialPairsRouting);
                         if Rule <> nil then
+                        begin
                             RuleRec := IntToStr(Rule.PreferedWidth[L]) + '|' + IntToStr(Rule.PreferedGap[L]) + '|' + Rule.Name;
+                            // The pair can be routed without this limit
+                            try
+                                ApartRec := IntToStr(Rule.MaxUncoupledLength) + '|' + Rule.Name;
+                            except
+                                ApartRec := 'unread';
+                            end;
+                        end;
                         if Matched then
                         begin
                             // The pair can be routed without this rule
@@ -8548,6 +8560,7 @@ begin
                         Board.RemovePCBObject(Probe);
                     end;
                     Rules.Add('"' + JSONEscapeString(RuleRec) + '"');
+                    Uncoupled.Add('"' + JSONEscapeString(ApartRec) + '"');
                     if Matched then Lengths.Add('"' + JSONEscapeString(LengthRec) + '"');
                 end;
             end;
@@ -8556,6 +8569,7 @@ begin
         AddJSONProperty(Props, 'board_path', Board.FileName);
         AddJSONProperty(Props, 'layer', Layer2String(L));
         Props.Add(BuildJSONArray(Rules, 'rules'));
+        Props.Add(BuildJSONArray(Uncoupled, 'uncoupled'));
         if Matched then Props.Add(BuildJSONArray(Lengths, 'matched'));
         Props.Add(BuildJSONArray(Items, 'located'));
         Result := BuildJSONObject(Props);
@@ -8564,6 +8578,7 @@ begin
         Items.Free;
         Rules.Free;
         Lengths.Free;
+        Uncoupled.Free;
         Props.Free;
     end;
 end;
