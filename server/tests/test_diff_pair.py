@@ -1185,12 +1185,12 @@ class RouteDiffPairTest(unittest.TestCase):
 
         plain = uncoupled([f"{500 * MIL}|DiffPairs"] * 2)
         self.assertEqual((plain["limit"], plain["rule"]), (500, "DiffPairs"))
-        self.assertGreater(plain["length"], 0)
+        self.assertGreater(plain["estimate"], 0)
         self.assertNotIn("note", plain)
         loops = uncoupled([f"{500 * MIL}|DiffPairs", f"{100 * MIL}|Tight|er"], match_lengths=True)
-        self.assertGreater(loops["length"], plain["length"])
+        self.assertGreater(loops["estimate"], plain["estimate"])
         self.assertEqual((loops["limit"], loops["rule"]), (100, "Tight|er"))
-        for said in (str(loops["length"]), "allows 100", "larger tolerance", "Rules To Check"):
+        for said in ("may", "(100.0,", "larger tolerance"):
             self.assertIn(said, loops["note"])
         # Too long without loops too, but then they are not the reason
         self.assertNotIn("tolerance", uncoupled([f"{MIL}|DiffPairs"] * 2)["note"])
@@ -1200,6 +1200,42 @@ class RouteDiffPairTest(unittest.TestCase):
             reply = uncoupled(limits)
             self.assertNotIn("limit", reply)
             self.assertIn("not found", reply["limit_note"])
+
+    def test_uncoupled_length_checked_by_altium(self):
+        def uncoupled(answer, limit=500, **kwargs):
+            pair = {**self.pads(), "matched": ["", ""], "uncoupled": [f"{limit * MIL}|DiffPairs"] * 2}
+            pair["located"][0] = pair["located"][0].replace("pad|0|", f"pad|{-20 * MIL}|")
+            made = {"origin_x": 0, "origin_y": 0, "created": [], "violations": [], "pairs_checked": 3}
+            if answer is not None:
+                made["uncoupled"] = answer
+            reply, _ = self.call({"pair": pair, "route": made},
+                                 **{"start": ["J1-1", "J1-2"], "waypoints": [[900, 25]], **kwargs})
+            self.assertTrue(reply["success"], reply)
+            return reply["uncoupled"]
+
+        # Altium's answer counts, not the estimate, which is over the limit here
+        good = uncoupled("ok|DiffPairs", limit=1)
+        self.assertGreater(good["estimate"], good["limit"])
+        self.assertTrue(good["within_limit"])
+        self.assertNotIn("note", good)
+        over = "over|Diff|Pairs|[Uncoupled Length = 16.592mm], [Maximum Uncoupled Length = 12.7mm]"
+        bad = uncoupled(over, match_lengths=True)
+        self.assertEqual((bad["within_limit"], bad["rule"]), (False, "Diff|Pairs"))
+        self.assertAlmostEqual(bad["length"], 653.2283, places=3)
+        for said in ("[Uncoupled Length = 16.592mm]", "larger tolerance", "Rules To Check"):
+            self.assertIn(said, bad["note"])
+        self.assertNotIn("tolerance", uncoupled(over)["note"])
+        self.assertEqual(uncoupled(over.replace("16.592mm", "16,592 mm"), unit="mm", waypoints=[[22.86, 0.635]])["length"],
+                         16.592)
+        self.assertEqual(uncoupled("over|DiffPairs|[Uncoupled Length = 600mil]")["length"], 600)
+        self.assertNotIn("length", uncoupled("over|DiffPairs|[no number]"))
+        for answer, said in (("nopair", "no differential pair"), ("norule", "no enabled rule"), ("unread", "failed"),
+                             (None, "failed")):
+            reply = uncoupled(answer)
+            self.assertNotIn("within_limit", reply)
+            self.assertIn(said, reply["check_note"])
+        # Not asked without check
+        self.assertNotIn("check_note", uncoupled(None, check=False))
 
     def test_match_lengths_reply_and_copper(self):
         answer = {**self.pads(), "matched": ["", ""]}

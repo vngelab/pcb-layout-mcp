@@ -8757,6 +8757,55 @@ begin
     Result := Prim;
 end;
 
+// What Rule, a differential pair routing rule, says of the length over which
+// the pair of these two nets runs further apart than its gap: 'ok|name' or
+// 'over|name|the text of the violation'. The rule's own check looks at all
+// the copper of the pair. 'nopair' when the board has no pair of these nets,
+// 'norule' without an enabled rule, 'unread' when the check failed.
+function GeoPairApart(Board: IPCB_Board; Rule: IPCB_Rule; NetA, NetB: IPCB_Net): String;
+var
+    It        : IPCB_BoardIterator;
+    DP, Pair  : IPCB_DifferentialPair;
+    Violation : IPCB_Violation;
+    P, N      : String;
+begin
+    Result := 'norule';
+    if Rule = nil then Exit;
+    if not Rule.Enabled then Exit;
+    // The copper is on the board whatever this check says
+    try
+        Pair := nil;
+        It := Board.BoardIterator_Create;
+        It.AddFilter_ObjectSet(MkSet(eDifferentialPairObject));
+        It.AddFilter_LayerSet(AllLayers);
+        It.AddFilter_Method(eProcessAll);
+        DP := It.FirstPCBObject;
+        while DP <> nil do
+        begin
+            if (DP.PositiveNet <> nil) and (DP.NegativeNet <> nil) then
+            begin
+                P := DP.PositiveNet.Name;
+                N := DP.NegativeNet.Name;
+                if ((P = NetA.Name) and (N = NetB.Name)) or ((P = NetB.Name) and (N = NetA.Name)) then Pair := DP;
+            end;
+            DP := It.NextPCBObject;
+        end;
+        Board.BoardIterator_Destroy(It);
+        if Pair = nil then
+            Result := 'nopair'
+        else
+        begin
+            Violation := Rule.ActualCheck(Pair, nil);
+            if Violation = nil then
+                Result := 'ok|' + Rule.Name
+            else
+                Result := 'over|' + Rule.Name + '|' + Violation.Description;
+        end;
+    except
+        Result := 'unread';
+    end;
+end;
+
 // route: Tracks 'layer|x1|y1|x2|y2' (and '|net' when it is not NetName) and
 // Vias 'x|y|layer|layer' per '~'-separated item (internal units from the
 // origin). Pieces are tracks 'T|layer|width|x1|y1|x2|y2|net' and arcs
@@ -8766,11 +8815,12 @@ end;
 // anything is added, so a bad item adds nothing. With Undo, a route that
 // breaks a rule (other than against pour copper) is taken off again before
 // the undo step closes: nothing of it is left, and Ctrl+Z cannot bring it
-// back.
+// back. With Check and copper of two nets, uncoupled is GeoPairApart's answer.
 function GeoRoute(Board: IPCB_Board; NetName, Tracks, Pieces, Vias, Layers: String; Width, ViaSize, ViaHole: Integer;
                   Check, Undo: Boolean): String;
 var
     Net, TrackNet, OtherNet : IPCB_Net;
+    PairRule : IPCB_Rule;
     TrackList, PieceList, ViaList, LayerList, Items, Made, Props : TStringList;
     Created : TInterfaceList;
     Track  : IPCB_Track;
@@ -8944,10 +8994,17 @@ begin
         finally
             PCBServer.PostProcess;
         end;
+        // Looked up now: analyzing a net can join tracks, and the one asked
+        // about may then be gone
+        PairRule := nil;
+        if Check and (OtherNet <> nil) and not Removed and (Created.Count > 0) then
+            PairRule := Board.FindDominantRuleForObject(Created.Items[0], eRule_DifferentialPairsRouting);
         // Bring the ratsnest up to date on the net, as place_copper does, or
         // the lines the route now connects stay drawn
         Board.AnalyzeNet(Net);
         if OtherNet <> nil then Board.AnalyzeNet(OtherNet);
+        if Check and (OtherNet <> nil) and not Removed then
+            AddJSONProperty(Props, 'uncoupled', GeoPairApart(Board, PairRule, Net, OtherNet));
         Board.ViewManager_FullUpdate;
         AddJSONProperty(Props, 'board_path', Board.FileName);
         AddJSONInteger(Props, 'origin_x', Board.XOrigin);

@@ -6821,10 +6821,11 @@ def _pair_tolerance(records: list) -> tuple:
 
 
 def _pair_uncoupled(records: list, apart: int, length, loops: bool) -> dict:
-    """How far the two lines run further apart than their gap, for the reply;
-    records are GeoPair's uncoupled ones, the most the differential pair
-    routing rule of each line allows|name."""
-    reply = {"length": length(apart)}
+    """How far the two lines run further apart than their gap, for the reply:
+    an estimate, before Altium has seen the pair. records are GeoPair's
+    uncoupled ones, the most the differential pair routing rule of each line
+    allows|name."""
+    reply = {"estimate": length(apart)}
     limits = [(int(parts[0]), parts[1]) for parts in (record.split("|", 1) for record in records)
               if len(parts) == 2 and parts[0].isdigit() and int(parts[0]) > 0]
     if not limits:
@@ -6833,12 +6834,37 @@ def _pair_uncoupled(records: list, apart: int, length, loops: bool) -> dict:
     limit, rule = min(limits)
     reply.update({"limit": length(limit), "rule": rule})
     if apart > limit:
-        reply["note"] = (f"The lines run further apart than their gap for about {length(apart)}, both lines added up, and rule "
-                         f"{rule} allows {length(limit)} (Max Uncoupled Length). "
-                         + ("Every loop adds to it, and a larger tolerance takes fewer of them. " if loops else "")
-                         + "The violations here do not include this. The batch DRC reports it only when Differential "
-                           "Pairs Routing is on in its Rules To Check.")
+        reply["note"] = (f"The lines may run further apart than their gap for longer than rule {rule} allows "
+                         f"({length(limit)}, Max Uncoupled Length). Altium often counts less than this estimate; routed "
+                         "with check, the pair gets its answer." + (_FEWER_LOOPS if loops else ""))
     return reply
+
+
+_FEWER_LOOPS = " Every loop adds to it, and a larger tolerance takes fewer of them."
+
+
+def _pair_uncoupled_checked(reply: dict, answer: str, unit: str, loops: bool) -> dict:
+    """_pair_uncoupled's account with the answer of Altium's own check of the
+    routed pair, GeoPairApart's."""
+    state, _, rest = str(answer or "").partition("|")
+    if state == "ok":
+        reply = {key: value for key, value in reply.items() if key != "note"}
+        return {**reply, "rule": rest, "within_limit": True}
+    if state == "over":
+        # A rule's name can have a "|" in it, the text of the violation starts with "["
+        rule, _, text = rest.rpartition("|[")
+        reply = {**reply, "rule": rule or rest, "within_limit": False}
+        found = re.search(r"=\s*([\d.,]+)\s*(mm|mil)", text)
+        if found:
+            value = float(found.group(1).replace(",", "."))
+            reply["length"] = round(value * {"mm": 1, "mil": 0.0254}[found.group(2)] / {"mm": 1, "mil": 0.0254}[unit], 4)
+        reply["note"] = (f"The pair breaks rule {reply['rule']}: its lines run further apart than their gap for longer than "
+                         f"Max Uncoupled Length allows. Altium says: [{text}." + (_FEWER_LOOPS if loops else "")
+                         + " This is not among the violations here, and the batch DRC reports it only when Differential "
+                           "Pairs Routing is on in its Rules To Check.")
+        return reply
+    why = {"nopair": "the board has no differential pair of these two nets", "norule": "no enabled rule applies to it"}
+    return {**reply, "check_note": "Altium did not check this: " + why.get(state, "its check failed") + "."}
 
 
 def _pair_tuning(tuning: dict, length, tolerance: int, source: str, width: int, chosen: bool = False) -> dict:
@@ -7129,11 +7155,12 @@ async def route_diff_pair(ctx: Context, start: list, waypoints: list = None, end
              length, tracks and, with corner_radius, arcs (center, radius,
              start_angle, end_angle, width, as place_copper takes them;
              counter-clockwise); length_difference (P less N, with the loops
-             in it); uncoupled: length (how far the lines run further apart
-             than their gap, both lines added up as Altium's rule check does,
-             to a few percent and for this stretch only), limit and rule (Max
-             Uncoupled Length of the pair's routing rule), and a note when it
-             is over the limit; start_converge and end_converge (length of the 45 degree
+             in it); uncoupled, how far the lines run further apart than their
+             gap: estimate (for this stretch; Altium often counts less),
+             limit and rule (Max Uncoupled Length of the pair's routing
+             rule), and once routed with check within_limit, the answer of
+             Altium's own check of all the copper of the pair, with a note
+             and Altium's length when it is false; start_converge and end_converge (length of the 45 degree
              part at the pads); and the violations as in route_path. With
              match_lengths also tuning: loops (how many, 0 with a note when
              none were needed), line (the shorter one), tolerance and where it
@@ -7343,6 +7370,9 @@ async def route_diff_pair(ctx: Context, start: list, waypoints: list = None, end
         reply["pour_violations"] = pour
         reply["pour_note"] = ("Against pour copper as last poured; repour_polygons, then "
                               "check_objects_drc on the new copper.")
+    if check and not made.get("removed_again"):
+        reply["uncoupled"] = _pair_uncoupled_checked(reply["uncoupled"], made.get("uncoupled"), unit,
+                                                     bool(plan.get("tuning", {}).get("loops")))
     if made.get("removed_again"):
         reply.update({"success": False, "removed_again": True, "refs": [],
                       "note": "The pair broke a rule and was taken off again (undo_on_violation)."})
