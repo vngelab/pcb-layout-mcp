@@ -442,22 +442,26 @@ class MatchLengthsTest(unittest.TestCase):
         if not match.get("height"):
             self.assertFalse(tuning["short_sides"])
             for high in self.heights(line, old, w):
-                self.assertGreaterEqual(high * math.sqrt(2), 1.5 * w)
-                self.assertLessEqual(high * math.sqrt(2), 3 * w + 300)
+                self.assertGreaterEqual(high * math.sqrt(2), w)
+                # The lines are at most 3 times their gap apart
+                self.assertLessEqual(high, 2 * g + 100)
         points = self.points(line, w)
         added = [min(to_piece(p[:2], s) for s in old) for p in points]
         # Seen from the other line every loop is behind the line it is on
-        self.assertAlmostEqual(max(added), tuning["height"], delta=100)
+        if outward:
+            self.assertAlmostEqual(max(added), tuning["height"], delta=100)
         for p, off in zip(points, added):
             if outward and off > w / 2:
                 self.assertGreaterEqual(min(to_piece(p[:2], s) for s in beside), w + g + off - 3)
         if spacing:
-            # What a loop comes between is 4 widths of copper apart: 5 from centre to centre
+            # What a loop comes between is 4 widths of copper apart, 5 from centre to centre, and
+            # 2 from centre to centre in a row of loops
+            nearest = [min(range(len(old)), key=lambda k: to_piece(p[:2], old[k])) for p in points]
             for i, a in enumerate(points):
                 for j, b in enumerate(points[i + 1:], i + 1):
                     apart = math.dist(a[:2], b[:2])
                     if max(added[i], added[j]) > w / 4 and b[2] - a[2] > 1.35 * apart + w:
-                        self.assertGreaterEqual(apart, 5 * w - 5, (a, b))
+                        self.assertGreaterEqual(apart, (2 if nearest[i] == nearest[j] else 5) * w - 5, (a, b))
         return plan
 
     @staticmethod
@@ -467,29 +471,70 @@ class MatchLengthsTest(unittest.TestCase):
 
     def test_example(self):
         # 18.75 mil on a line of 6.3167 mil with a gap of 5 mil
-        for height, loops, high in ((75000, 3, 75440), (50000, 5, 45270), (0, 3, 75440)):
+        for height, loops, high in ((75000, 3, 75440), (50000, 5, 45270), (0, 5, 45270)):
             plan = self.matched(self.staggered(18.75), mils((800, 25)), w=63167, g=50000, height=height)
             tuning = plan["tuning"]
             self.assertEqual((tuning["difference_before"], tuning["line"], tuning["loops"]), (187500, "n", loops))
             self.assertAlmostEqual(tuning["height"], high, delta=10)
-            self.assertEqual(tuning["short_sides"], height == 50000)
+            self.assertFalse(tuning["short_sides"])
+            self.assertAlmostEqual(tuning["gaps"], (high + 50000) / 50000, delta=0.001)
 
-    def test_by_default_the_lowest_loops_with_long_enough_sides(self):
-        for radius in (0, 20 * MIL, 60 * MIL):
-            for by in (6, 13, 20):
-                plan = self.matched(self.staggered(by), mils((900, 25)), radius=radius)
-                tuning = plan["tuning"]
-                # One more loop would make the sides shorter than 1.5 widths
-                more = diff_pair._loop_adding(abs(tuning["difference_before"]) / (tuning["loops"] + 1), self.W, radius)
-                self.assertLess(more.height * math.sqrt(2), 1.5 * self.W + 200)
+    def test_by_default_the_lines_stay_within_twice_their_gap(self):
+        for w, g in ((5, 7), (6.3167, 5), (4, 8), (6, 4.5)):
+            w, g = round(w * MIL), round(g * MIL)
+            for radius in (0, 20 * MIL, 60 * MIL):
+                for by in (17, 20, 27):
+                    tuning = self.matched(self.staggered(by), mils((1200, 25)), w=w, g=g, radius=radius)["tuning"]
+                    self.assertEqual(tuning["gap"], round(tuning["height"] + g))
+                    # One more loop would make the sides shorter than 1.5 widths, one less the gap too wide
+                    more, less = (diff_pair._loop_adding(abs(tuning["difference_before"]) / n, w, radius).height
+                                  if n else math.inf for n in (tuning["loops"] + 1, tuning["loops"] - 1))
+                    # Over twice the gap only where the next lower loops have sides shorter than the width
+                    self.assertTrue(tuning["gaps"] < 2.001 or more * math.sqrt(2) < w, (w, g, radius, by))
+                    self.assertLess(tuning["gaps"], 2.2)
+                    self.assertTrue(more * math.sqrt(2) < 1.5 * w or more < tuning["height"] and less > g)
 
-    def test_by_default_higher_loops_where_the_lowest_do_not_fit(self):
-        low = self.matched(self.staggered(30), mils((900, 25)))["tuning"]
-        high = self.matched(self.staggered(30), mils((330, 25)))["tuning"]
-        self.assertEqual((low["loops"], high["loops"]), (6, 4))
-        # Not more than twice as high, but what would fit is said
-        with self.assertRaisesRegex(diff_pair.PairError, "2 loops 10.62.* mil high.* tune_height of 36.3 mil would"):
-            self.matched(self.staggered(30), mils((215, 25)))
+    def test_the_top_of_a_loop_is_three_widths_long(self):
+        plan = self.matched(self.staggered(20), mils((900, 25)))
+        base = max(plan["n"], key=lambda t: abs(t[2] - t[0]))[1]
+        level = [(y1 < base - self.W / 2, x2 - x1) for x1, y1, x2, y2 in plan["n"] if y1 == y2 and x1 > 50 * MIL]
+        tops, others = ([length for top, length in level if top is wanted] for wanted in (True, False))
+        self.assertEqual(len(tops), plan["tuning"]["loops"])
+        self.assertEqual(set(tops), {3 * self.W})
+        self.assertEqual((plan["tuning"]["top"], plan["tuning"]["tops"]), (3 * self.W, 3))
+        # And so is the line between two of them; what comes before and after them is longer
+        self.assertEqual(sorted(others)[:len(tops) - 1], [3 * self.W] * (len(tops) - 1))
+
+    def test_a_narrow_gap_gives_way_before_the_side_gets_shorter_than_the_width(self):
+        tuning = self.matched(self.staggered(20), mils((1200, 25)), w=8 * MIL, g=4 * MIL)["tuning"]
+        self.assertGreater(tuning["gaps"], 2)
+        self.assertLess(tuning["gaps"], 3)
+
+    def test_without_room_higher_loops_and_then_shorter_tops(self):
+        for radius in (0, 20 * MIL):
+            seen = []
+            for far in range(600, 150, -10):
+                start, way = self.staggered(30), mils((far, 25))
+                try:
+                    tuning = self.matched(start, way, radius=radius)["tuning"]
+                except diff_pair.PairError as error:
+                    # Not with the lines more than 3 times their gap apart, but what would fit is said
+                    self.assertRegex(str(error), "loops? 14 mil high.* tune_height of .* would fit, but .* 3[.][0-9] times")
+                    break
+                self.assertLessEqual(tuning["gaps"], 3.01)
+                if tuning["tops"] < 3:
+                    # Longer ones do not fit there, however high within the limit
+                    longer = tuple(top for top in diff_pair.LOOP_TOPS if top > tuning["tops"])
+                    with mock.patch.object(diff_pair, "LOOP_TOPS", longer), self.assertRaises(diff_pair.PairError):
+                        self.matched(start, way, radius=radius)
+                seen.append((tuning["tops"], tuning["gaps"]))
+            else:
+                self.fail("there was always room")
+            self.assertEqual(seen[0][0], 3)
+            self.assertLess(seen[0][1], 2.2)
+            self.assertEqual([top for top, _ in seen], sorted((top for top, _ in seen), reverse=True))
+            self.assertGreater(max(gap for top, gap in seen if top == 3), 2.3)
+            self.assertEqual(seen[-1][0], 2)
 
     def test_with_arcs(self):
         for radius in (20 * MIL, 60 * MIL):
@@ -499,7 +544,8 @@ class MatchLengthsTest(unittest.TestCase):
             self.assertEqual(len(arcs), 2 + 4 * plan["tuning"]["loops"])
             self.assertLessEqual(max(arcs), radius)
             # Two arcs share the side of a loop
-            self.assertAlmostEqual(min(arcs), plan["tuning"]["height"] / math.sqrt(2) / math.tan(math.pi / 8), delta=2)
+            self.assertAlmostEqual(min(arcs), min(plan["tuning"]["height"] / math.sqrt(2), 1.5 * self.W) / math.tan(math.pi / 8),
+                                   delta=2)
 
     def test_a_large_loop_has_the_radius_asked_for(self):
         plan = self.matched(self.staggered(40), mils((900, 25)), radius=10 * MIL, height=30 * MIL)
@@ -542,8 +588,8 @@ class MatchLengthsTest(unittest.TestCase):
         self.assertEqual((plan["tuning"]["loops"], plan["tuning"]["reason"]), (0, "equal"))
 
     def test_goes_on_behind_a_corner(self):
-        # 200 mil of straight line before the corner do not take all the loops
-        plan = self.matched(self.staggered(40), mils((250, 25), (700, 475)), height=8 * MIL)
+        # 150 mil of straight line before the corner do not take all the loops
+        plan = self.matched(self.staggered(40), mils((200, 25), (700, 525)), height=8 * MIL)
         self.assertLess(plan["tuning"]["from"][0], 200 * MIL)
         self.assertGreater(plan["tuning"]["to"][1], 60 * MIL)
 
@@ -559,8 +605,8 @@ class MatchLengthsTest(unittest.TestCase):
         self.assertGreater(max(plan["tuning"]["from"][0], plan["tuning"]["to"][0]), 400 * MIL)
 
     def test_no_room_says_what_is_missing_and_what_fits(self):
-        for radius in (0, 20 * MIL):
-            start, way = self.staggered(30), mils((260, 25))
+        for radius, far in ((0, 220), (20 * MIL, 240)):
+            start, way = self.staggered(30), mils((far, 25))
             with self.assertRaisesRegex(diff_pair.PairError, "room for [1-9] loops? 7 mil high") as caught:
                 self.matched(start, way, radius=radius, height=7 * MIL)
             text = str(caught.exception)
@@ -574,13 +620,24 @@ class MatchLengthsTest(unittest.TestCase):
         with self.assertRaisesRegex(diff_pair.PairError, "No other tune_height fits"):
             self.matched(self.staggered(30), mils((100, 25)))
 
-    def test_not_put_on_a_far_straight(self):
+    def test_on_a_far_straight_only_where_there_is_no_room_nearer(self):
         # Short steps next to the pads, a long straight line only after 15 mm
         way = mils(*((80 * i + 80, 25 + 80 * ((i + 1) // 2)) for i in range(10)), (2500, 425))
-        with self.assertRaisesRegex(diff_pair.PairError, "within 15 mm"):
-            self.matched(self.staggered(60), way, height=8 * MIL)
+        reach = 15 / 0.0254 * MIL
+        for height in (0, 8 * MIL):
+            plan = self.matched(self.staggered(60), way, height=height)
+            self.assertGreater(plan["tuning"]["distance"], reach)
+            # No further than they have to be: some are on the steps, or at the start of the long line
+            self.assertLess(plan["tuning"]["from"][0], 900 * MIL)
+            self.assertLess(plan["tuning"]["to"][0], 1400 * MIL)
+            self.assertLessEqual(plan["tuning"]["gaps"], 3)
+            if not height:
+                # As few as may be, to end nearer
+                self.assertGreater(plan["tuning"]["gaps"], 2.5)
+                self.assertEqual(plan["tuning"]["tops"], 2)
+        self.assertLessEqual(self.matched(self.staggered(10), way)["tuning"]["distance"], reach)
         plan = self.matched(self.staggered(60), way, height=8 * MIL, at=(1500 * MIL, 425 * MIL))
-        self.assertGreater(plan["tuning"]["distance"], 15 / 0.0254 * MIL)
+        self.assertGreater(plan["tuning"]["distance"], reach)
 
     def test_tune_at(self):
         way = mils((1000, 25), (1000, -950))
@@ -590,9 +647,9 @@ class MatchLengthsTest(unittest.TestCase):
         self.assertGreater(plan["tuning"]["distance"], 1300 * MIL)
         # Next to the end of the straight line the loops are as near as they can be
         plan = self.matched(self.staggered(20), way, at=(1000 * MIL, -1000 * MIL))
-        self.assertAlmostEqual(plan["tuning"]["to"][1], -925 * MIL, delta=200)
+        self.assertAlmostEqual(plan["tuning"]["to"][1], -935 * MIL, delta=200)
         with self.assertRaisesRegex(diff_pair.PairError, "nearest to tune_at .* tune_height of"):
-            self.matched(self.staggered(30), mils((260, 25)), at=(200 * MIL, 25 * MIL), height=7 * MIL)
+            self.matched(self.staggered(30), mils((220, 25)), at=(200 * MIL, 25 * MIL), height=7 * MIL)
 
     def test_tolerance(self):
         for tolerance, loops in ((200000, False), (199999, True), (0, True)):
@@ -601,14 +658,15 @@ class MatchLengthsTest(unittest.TestCase):
             self.assertEqual(plan["tuning"].get("reason"), None if loops else "tolerance")
 
     def test_less_than_the_smallest_loop_adds_is_left(self):
-        # sides of 1.5 widths: 5.3 mil high, 4.39 mil more line
-        plan = self.matched(self.staggered(4.3), mils((900, 25)))
+        # sides of one width: 3.54 mil high, 2.93 mil more line
+        plan = self.matched(self.staggered(2.9), mils((900, 25)))
         self.assertEqual((plan["tuning"]["loops"], plan["tuning"]["reason"]), (0, "small"))
-        self.assertAlmostEqual(plan["tuning"]["least"], 43934, delta=100)
-        self.assertAlmostEqual(plan["tuning"]["least_height"], 53033, delta=101)
-        self.assertEqual(self.matched(self.staggered(4.5), mils((900, 25)))["tuning"]["loops"], 1)
+        self.assertAlmostEqual(plan["tuning"]["least"], 29289, delta=100)
+        self.assertAlmostEqual(plan["tuning"]["least_height"], 35355, delta=101)
+        self.assertEqual(self.matched(self.staggered(3), mils((900, 25)))["tuning"]["loops"], 1)
         # A lower loop when asked for
-        self.assertEqual(self.matched(self.staggered(4.3), mils((900, 25)), height=4 * MIL)["tuning"]["loops"], 2)
+        tuning = self.matched(self.staggered(2.9), mils((900, 25)), height=round(2.5 * MIL))["tuning"]
+        self.assertEqual((tuning["loops"], tuning["short_sides"]), (2, True))
 
     def test_no_loops_on_a_piece_of_another_width(self):
         plan = diff_pair.plan_pair(self.staggered(20), mils((900, 25)), None, self.W, self.G)
@@ -867,7 +925,8 @@ class WidthChangesTest(unittest.TestCase):
                 found.append(w)
             for b in points:
                 if abs(b[2] - a[2]) > 1.35 * math.dist(a[:2], b[:2]) + w:
-                    self.assertGreaterEqual(math.dist(a[:2], b[:2]), 5 * w - 5)
+                    row = min(old, key=lambda s: to_piece(b[:2], s)) is nearest[i]
+                    self.assertGreaterEqual(math.dist(a[:2], b[:2]), (2 if row else 5) * w - 5)
             # Clear of every taper
             for change in plan["width_changes"]:
                 for piece, _, _ in self.taper(line, change)[0]:
@@ -887,8 +946,8 @@ class WidthChangesTest(unittest.TestCase):
                 widths = self.loops(plan, plain, {size[0], after[0]})
                 self.assertEqual(len(widths), plan["tuning"]["loops"])
                 self.assertEqual(plan["tuning"]["width"], max(widths))
-                # Sides of 1.5 widths where the line is widest
-                self.assertGreaterEqual(plan["tuning"]["height"] * math.sqrt(2) + 2, 1.5 * max(widths))
+                # Sides of one width where the line is widest
+                self.assertGreaterEqual(plan["tuning"]["height"] * math.sqrt(2) + 2, max(widths))
         # Loops on both sides of the taper, each as wide as the line there
         self.assertEqual(set(self.loops(*[self.plan(way, self.THIN, [self.change((160, 25), self.THICK)], start, match=m)
                                           for m in ({}, None)], {self.THIN[0], self.THICK[0]})),
@@ -1050,16 +1109,18 @@ class RouteDiffPairTest(unittest.TestCase):
         answer = {**self.pads(), "matched": ["", ""]}
         answer["located"][0] = answer["located"][0].replace("pad|0|", f"pad|{-20 * MIL}|")
         made = {"origin_x": 0, "origin_y": 0, "created": [], "violations": [], "pairs_checked": 3}
-        ask = {"start": ["J1-1", "J1-2"], "waypoints": [[900, 25]], "match_lengths": True, "tune_height": 9}
+        ask = {"start": ["J1-1", "J1-2"], "waypoints": [[900, 25]], "match_lengths": True, "tune_height": 7}
         reply, sent = self.call({"pair": answer, "route": made}, **ask)
         self.assertTrue(reply["success"], reply)
         tuning = reply["tuning"]
-        self.assertEqual((tuning["loops"], tuning["line"], tuning["difference_before"]), (3, "n", 20))
-        self.assertAlmostEqual(tuning["height"], 20 / 3 / (2 * math.sqrt(2) - 2), places=2)
+        self.assertEqual((tuning["loops"], tuning["line"], tuning["difference_before"]), (4, "n", 20))
+        self.assertAlmostEqual(tuning["height"], 20 / 4 / (2 * math.sqrt(2) - 2), places=2)
         self.assertAlmostEqual(tuning["added"], 20, places=1)
         self.assertAlmostEqual(tuning["length_before"] + tuning["added"], reply["n"]["length"], places=3)
         self.assertEqual(tuning["from"][1], 19)
         self.assertGreater(tuning["to"][0], tuning["from"][0])
+        self.assertAlmostEqual(tuning["gap_in_loops"], tuning["height"] + 7, places=3)
+        self.assertEqual(tuning["top"], 15)
         self.assertNotIn("note", tuning)
         sent_tracks = [t.split("|") for t in sent[1]["tracks"].split("~")]
         for name, net in (("p", "D_P"), ("n", "D_N")):
@@ -1075,21 +1136,32 @@ class RouteDiffPairTest(unittest.TestCase):
         self.assertAlmostEqual((planned["tuning"]["from"][0] + planned["tuning"]["to"][0]) / 2, 15, places=2)
         self.assertLessEqual(planned["tuning"]["height"], 0.202)
 
-    def test_short_sides_are_noted(self):
+    def test_loops_outside_the_usual_limits_are_noted(self):
         answer = {**self.pads(), "matched": ["", ""]}
         answer["located"][0] = answer["located"][0].replace("pad|0|", f"pad|{-20 * MIL}|")
         ask = {"start": ["J1-1", "J1-2"], "waypoints": [[900, 25]], "match_lengths": True, "dry_run": True}
-        reply, _ = self.call({"pair": answer}, tune_height=5, **ask)
-        self.assertIn("1.5 track widths", reply["tuning"]["note"])
-        # Never without a tune_height
+        reply, _ = self.call({"pair": answer}, tune_height=3, **ask)
+        self.assertIn("shorter than the track is wide", reply["tuning"]["note"])
+        reply, _ = self.call({"pair": answer}, tune_height=26, **ask)
+        self.assertRegex(reply["tuning"]["note"], "^In the loops the lines are [34][.][0-9] times their gap apart")
+        reply, _ = self.call({"pair": answer}, tune_at=[800, 25], **ask)
+        self.assertRegex(reply["tuning"]["note"], "^The loops reach more than 15 mm .* without tune_at")
+        reply, _ = self.call({"pair": answer}, **{**ask, "waypoints": [[155, 25]]})
+        self.assertRegex(reply["tuning"]["note"], "The tops of the loops .* are 2(.5)? track widths long, as there is no room near mismatch_at for 3")
+        # Short steps next to the pads: no room for them all within 15 mm
+        way = [[45 * i + 80, 25 + 45 * ((i + 1) // 2)] for i in range(16)] + [[2500, 385]]
+        far, _ = self.call({"pair": answer}, **{**ask, "waypoints": way})
+        self.assertGreater(far["tuning"]["distance"], 15 / 0.0254)
+        self.assertRegex(far["tuning"]["note"], "The loops reach more than 15 mm .* a longer straight part")
+        # Where there is room, none of them without tune_height and tune_at
         reply, _ = self.call({"pair": answer}, **ask)
         self.assertNotIn("note", reply["tuning"])
         # Too little for one loop: which height would do
-        answer["located"][0] = answer["located"][0].replace(f"pad|{-20 * MIL}|", f"pad|{-3 * MIL}|")
+        answer["located"][0] = answer["located"][0].replace(f"pad|{-20 * MIL}|", f"pad|{round(-2.5 * MIL)}|")
         reply, _ = self.call({"pair": answer}, **ask)
-        self.assertEqual((reply["tuning"]["loops"], reply["length_difference"]), (0, 3))
-        self.assertIn("A tune_height under 5.31", reply["tuning"]["note"])
-        reply, _ = self.call({"pair": answer}, tune_height=3.5, **ask)
+        self.assertEqual((reply["tuning"]["loops"], reply["length_difference"]), (0, 2.5))
+        self.assertIn("A tune_height under 3.54", reply["tuning"]["note"])
+        reply, _ = self.call({"pair": answer}, tune_height=2.5, **ask)
         self.assertEqual(reply["tuning"]["loops"], 2)
         self.assertLessEqual(abs(reply["length_difference"]), 0.1)
 

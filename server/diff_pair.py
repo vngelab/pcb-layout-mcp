@@ -34,6 +34,7 @@ are at an angle of their own, a fraction of a degree. An arc's centre and
 radius are whole units too, so its ends can be up to two units off the
 segments.
 """
+import itertools
 import math
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -56,16 +57,20 @@ ALIGN = 10000
 
 # Rounding to whole units moves the end of an arc by up to this much
 SNAP = 2
-# The tops of the loops that lengthen a line, and the line between them, are at
-# least this many widths long: the copper on either side is 4 widths apart
-LOOP_SPACING = 5
-# A loop's side is at least this many widths long, unless a lower height is
-# asked for
+# The top of a loop, and the line between two of them, is this many widths
+# long: the first where there is room, then the next ones
+LOOP_TOPS = (3, 2.5, 2)
+# From centre to centre a loop stays this many widths away from the rest of
+# the pair: 4 widths of space
+LOOP_CLEAR = 5
+# How many times the pair's usual gap apart the two lines should be in a loop
+# at most, and how many where there is no room for loops that low
+LOOP_GAP = 2
+LOOP_WIDEST_GAP = 3
+# A loop's side is at least this many widths long where that keeps to LOOP_GAP.
+# Where the gap is narrow it is shorter, but not under one width
 LOOP_SIDE = 1.5
-# Without a height given loops are as low as their sides allow. Where there is
-# no room for that many, fewer are used, up to this many times as high
-LOOP_STRETCH = 2
-# Loops lie within 15 mm of line from where the lengths part
+# Loops lie within 15 mm of line from where the lengths part if there is room
 LOOP_REACH = 5905511
 # Loops may be this much higher than asked for when that saves one
 HEIGHT_SLACK = 1.01
@@ -482,12 +487,13 @@ def _apart(s: Tuple[int, int, int, int], t: Tuple[int, int, int, int]) -> float:
 
 class _Loop:
     """The shape of a loop of this height on a line of this width: a
-    trapezoid, its corners rounded up to radius."""
+    trapezoid with a top of so many widths, its corners rounded up to
+    radius."""
 
-    def __init__(self, height: float, width: int, radius: float):
+    def __init__(self, height: float, width: int, radius: float, top: float = LOOP_TOPS[0]):
         self.height = height
-        # The arcs at both ends of a side share it
-        self.radius = min(radius, height * math.sqrt(2) / 2 / TANGENT[1])
+        # The arcs at both ends of a side share it, and those at both ends of the top
+        self.radius = min(radius, height * math.sqrt(2) / 2 / TANGENT[1], _widest_arc(width, top))
         if 2 * self.radius < width:
             self.radius = 0
         self.bend = self.radius * TANGENT[1]
@@ -495,28 +501,33 @@ class _Loop:
         self.gain = 2 * height * (math.sqrt(2) - 1) - 4 * self.radius * (2 * TANGENT[1] - math.pi / 4)
         # Kept to all other parts of the pair. An arc passes its corner on the
         # inside, which brings it nearer to them; 0.01 mil for rounding
-        self.near = LOOP_SPACING * width + self.radius * (1 / math.cos(math.pi / 8) - 1) + 100
-        # The top, and what is left straight between loops and at corners
-        self.straight = max(self.near, 2 * self.bend)
+        self.near = LOOP_CLEAR * width + self.radius * (1 / math.cos(math.pi / 8) - 1) + 100
+        self.top = top * width
 
     def steps(self, d: int) -> Tuple[int, int, int]:
         """(side, top, whole length along the line) on a line in direction
         d, in steps of the direction each of them runs in."""
-        side, top = round(self.height * math.hypot(*DIRS[d])), _steps(self.straight, d)
+        side, top = round(self.height * math.hypot(*DIRS[d])), _steps(self.top, d)
         # The two sides of a loop on a diagonal are one step in x and one in y
         return side, top, top + (side if d % 2 else 2 * side)
 
 
-def _loop_adding(gain: float, width: int, radius: float) -> _Loop:
+def _widest_arc(width: int, top: float) -> float:
+    """The largest radius that has room on the top of a loop."""
+    return top * width / 2 / TANGENT[1]
+
+
+def _loop_adding(gain: float, width: int, radius: float, top: float = LOOP_TOPS[0]) -> _Loop:
     """The loop that adds this much."""
+    radius = min(radius, _widest_arc(width, top))
     sharp = 2 * (math.sqrt(2) - 1)
-    loop = _Loop(gain / sharp, width, radius)
+    loop = _Loop(gain / sharp, width, radius, top)
     if loop.radius:
         saved = 4 * (2 * TANGENT[1] - math.pi / 4)
         height = gain / (sharp - saved * math.sqrt(2) / 2 / TANGENT[1])
         if height * math.sqrt(2) / 2 / TANGENT[1] > radius:
             height = (gain + saved * radius) / sharp
-        loop = _Loop(height, width, radius)
+        loop = _Loop(height, width, radius, top)
     return loop
 
 
@@ -531,7 +542,7 @@ class _Tuning:
     def __init__(self, pieces: List[dict], beside: List[dict], runs: List[tuple], left: bool,
                  sizes: List[Tuple[int, int]]):
         self.pieces, self.beside, self.runs = pieces, beside, runs
-        self.widths = [width for width, _ in sizes]
+        self.sizes = [(width, pitch - width) for width, pitch in sizes]
         self.side = 1 if left else -1
         self.on = self._on_runs(pieces, left, sizes)
         self.on_beside = self._on_runs(beside, not left, sizes)
@@ -606,7 +617,7 @@ class _Tuning:
             u = DIRS[d]
             for index in on if straight else ():
                 piece = self.pieces[index]
-                if piece["width"] != self.widths[i]:
+                if piece["width"] != self.sizes[i][0]:
                     continue
                 low, high = 0, _dot(u, _sub(piece["to"], piece["from"])) // _dot(u, u)
                 if i == 0:
@@ -632,17 +643,21 @@ class _Tuning:
 
     def width(self, straight: dict) -> int:
         """The line's width on one of the straights."""
-        return self.widths[straight["run"]]
+        return self.sizes[straight["run"]][0]
 
-    def nearest_widths(self, place: Tuple[float, float]) -> List[int]:
-        """The widths of the straights, the one nearest to a place along the
-        line first."""
+    def size(self, straight: dict) -> Tuple[int, int]:
+        """The line's width and the pair's gap on one of the straights."""
+        return self.sizes[straight["run"]]
+
+    def nearest_sizes(self, place: Tuple[float, float]) -> List[Tuple[int, int]]:
+        """The widths and gaps of the straights, those nearest to a place
+        along the line first."""
         away = []
         for straight in self.straights():
             start, size = self.start[straight["index"]], math.hypot(*DIRS[straight["d"]])
             low, high = (start + steps * size for steps in straight["free"])
-            away.append((max(low - place[1], place[0] - high, 0), self.width(straight)))
-        return list(dict.fromkeys(width for _, width in sorted(away))) or self.widths[:1]
+            away.append((max(low - place[1], place[0] - high, 0), self.size(straight)))
+        return list(dict.fromkeys(size for _, size in sorted(away))) or self.sizes[:1]
 
     def _around(self, straight: dict, laid: List[tuple]) -> List[Tuple[tuple, float]]:
         """All copper of the pair but the straight itself and the other line
@@ -669,21 +684,21 @@ class _Tuning:
             worst = max(worst, need - min(_apart(segment, other) for segment in segments))
         return worst
 
-    def lay(self, shape: Callable[[int], Optional[_Loop]], count: int,
-            place: Tuple[float, float]) -> List[Tuple[dict, int, _Loop]]:
+    def lay(self, shape: Callable[[Tuple[int, int]], Optional[_Loop]], count: int,
+            place: Tuple[float, float], reach: float) -> List[Tuple[dict, int, _Loop]]:
         """Up to count loops as near as possible to a place along the line,
-        within LOOP_REACH of it, as (straight, steps along it, loop). shape
-        gives the loop for a line of some width, None for no loops there."""
+        within reach of it, as (straight, steps along it, loop). shape
+        gives the loop for a (width, gap), None for no loops there."""
         options = []
         for straight in self.straights():
             start, size = self.start[straight["index"]], math.hypot(*DIRS[straight["d"]])
             low, high = straight["free"]
             if start >= place[1]:
                 away = start + low * size - place[1]
-                high = min(high, math.floor((place[1] + LOOP_REACH - start) / size))
+                high = math.floor(min((place[1] + reach - start) / size, high))
             elif self.start[straight["index"] + 1] <= place[0]:
                 away = place[0] - start - high * size
-                low = max(low, math.ceil((place[0] - LOOP_REACH - start) / size))
+                low = math.ceil(max((place[0] - reach - start) / size, low))
             else:
                 continue
             if low < high:
@@ -691,11 +706,11 @@ class _Tuning:
         laid: List[Tuple[dict, int, _Loop]] = []
         # The nearest first, of two next to the same corner the longer one
         for _, _, forward, straight, low, high in sorted(options, key=lambda option: option[:2]):
-            loop = shape(self.width(straight))
+            loop = shape(self.size(straight))
             if not loop:
                 continue
             d, length = straight["d"], loop.steps(straight["d"])[2]
-            between = _steps(loop.straight, d)
+            between = _steps(loop.top, d)
             low, high = max(low, straight["free"][0] + between), min(high, straight["free"][1] - between) - length
             around = self._around(straight, laid)
             at = low if forward else high
@@ -709,7 +724,7 @@ class _Tuning:
                 at += move if forward else -move
         return laid
 
-    def lay_at(self, shape: Callable[[int], Optional[_Loop]], count: int,
+    def lay_at(self, shape: Callable[[Tuple[int, int]], Optional[_Loop]], count: int,
                point: Point) -> List[Tuple[dict, int, _Loop]]:
         """Up to count loops in a row on the straight nearest to a point, as
         near to it as possible."""
@@ -723,11 +738,11 @@ class _Tuning:
         if not straights:
             return []
         straight = min(straights, key=lambda s: math.dist(point, _step(s["from"], s["d"], onto(s))))
-        loop = shape(self.width(straight))
+        loop = shape(self.size(straight))
         if not loop:
             return []
         d, length = straight["d"], loop.steps(straight["d"])[2]
-        between = _steps(loop.straight, d)
+        between = _steps(loop.top, d)
         low, high = straight["free"][0] + between, straight["free"][1] - between
         around = self._around(straight, [])
         for n in range(min(count, (high - low + between) // (length + between)), 0, -1):
@@ -775,66 +790,91 @@ def _match_lengths(plan: dict, runs: List[tuple], p_left: bool, width: int, pitc
         tuning["reason"] = "tolerance" if missing > EQUAL else "equal"
         return
 
-    def usual(w):
-        """The height that gives the least side."""
-        return LOOP_SIDE * w / math.sqrt(2)
-
     line = _Tuning(plan[f"{name}_pieces"], plan[f"{other}_pieces"], runs, (name == "p") == p_left,
                    sizes or [(width, pitch)] * len(runs))
     place = line.mismatch()
-    widths = line.nearest_widths(place)
+
+    def lowest(size):
+        """The height that gives the shortest side."""
+        return min(size[0] / math.sqrt(2), highest(size))
+
+    def highest(size):
+        return height or (LOOP_WIDEST_GAP - 1) * size[1]
+
+    def fewest(size, top):
+        return math.ceil(missing / _Loop(height * HEIGHT_SLACK or highest(size), size[0], radius, top).gain)
+
+    nearest = line.nearest_sizes(place)
     # 0.01 mil for rounding
-    lowest = {w: _Loop(min(usual(w) + 100, height or math.inf), w, radius) for w in widths}
-    least = min(lowest.values(), key=lambda loop: loop.gain)
-    if missing < least.gain:
-        tuning.update({"reason": "small", "least": round(least.gain), "least_height": round(least.height)})
+    least = {size: _Loop(min(lowest(size) + 100, highest(size)), size[0], radius) for size in nearest}
+    smallest = min(least.values(), key=lambda loop: loop.gain)
+    if missing < smallest.gain:
+        tuning.update({"reason": "small", "least": round(smallest.gain), "least_height": round(smallest.height)})
         return
 
-    def lay(gain, count, low_too=True):
-        """count loops that each add gain, or without it are as high as they
-        may be; low_too: also where that makes their sides short."""
-        def shape(w):
-            loop = _loop_adding(gain, w, radius) if gain else _Loop(highest, w, radius)
-            return loop if low_too or loop.height >= min(usual(w), height or math.inf) - 1 else None
-        return line.lay_at(shape, count, at) if at else line.lay(shape, count, place)
+    def tried(size, most, top):
+        """The numbers of loops to try, in order: first the most that have
+        long sides and keep to LOOP_GAP, or if none do the fewest that keep
+        to it, then fewer and higher ones."""
+        heights = {n: _loop_adding(missing / n, size[0], radius, top).height
+                   for n in range(most, fewest(size, top) - 1, -1)}
+        low = [n for n in heights if heights[n] <= (LOOP_GAP - 1) * size[1] + 1]
+        return ([n for n in low if heights[n] * math.sqrt(2) >= LOOP_SIDE * size[0] - 2] or low[-1:]) + [
+            n for n in heights if n not in low]
 
-    # As many loops as have sides long enough, for the width next to the place
-    # first. Where the line is wider than that, only loops high enough for it
+    def sized(size, gain, top):
+        """The loop that adds gain, or without it the highest."""
+        return _loop_adding(gain, size[0], radius, top) if gain else _Loop(highest(size), size[0], radius, top)
+
+    def lay(gain, count, low_too=True, high_too=False, reach=math.inf, top=LOOP_TOPS[-1]):
+        """count loops that each add gain, or without it are as high as they
+        may be, with a top of so many widths; low_too: also where that makes their sides short, high_too:
+        also higher than they may be."""
+        def shape(size):
+            loop = sized(size, gain, top)
+            fits = high_too or not gain or loop.height <= highest(size) * HEIGHT_SLACK + 1
+            return loop if fits and (low_too or loop.height >= lowest(size) - 1) else None
+        return line.lay_at(shape, count, at) if at else line.lay(shape, count, place, reach)
+
+    # Within LOOP_REACH if there is room, otherwise as near to the place as there is.
+    # Higher loops come before ones with a shorter top: they save more room. Further
+    # away the shortest tops come first, as the loops then end nearer.
+    # For the size next to the place first; where the line is wider than that, only
+    # loops high enough for it
     laid: List[Tuple[dict, int, _Loop]] = []
     count = -1
-    for w in widths:
-        most = math.floor(missing / lowest[w].gain)
-        highest = height or LOOP_STRETCH * lowest[w].height
-        fewest = math.ceil(missing / _Loop(height * HEIGHT_SLACK or highest, w, radius).gain)
+    ways = [(math.inf, top) for top in LOOP_TOPS] if at else (
+        [(LOOP_REACH, top) for top in LOOP_TOPS] + [(math.inf, top) for top in reversed(LOOP_TOPS)])
+    for (reach, top), size in itertools.product(ways, nearest):
+        most = math.floor(missing / least[size].gain)
         if not most:
             continue
         if height:
             # More loops, lower ones, may fit where the fewest do not
-            counts = [fewest] + list(range(fewest + 1, most + 1))
+            counts = [fewest(size, top)] + list(range(fewest(size, top) + 1, most + 1))
         else:
-            counts = list(range(most, fewest - 1, -1))
+            counts = tried(size, most, top)
+            if reach > LOOP_REACH and not at:
+                # Few high ones reach less far
+                counts.sort()
         for count in counts:
-            laid = lay(missing / count, count, bool(height) and count == fewest)
+            laid = lay(missing / count, count, bool(height) and count == fewest(size, top), reach=reach, top=top)
             if len(laid) == count:
                 break
         if len(laid) == count:
             break
     else:
-        w = max(widths)
-        highest = height or LOOP_STRETCH * lowest[w].height
-        fewest = math.ceil(missing / _Loop(height * HEIGHT_SLACK or highest, w, radius).gain)
-
-        def sized(gain):
-            return _loop_adding(gain, w, radius) if gain else _Loop(highest, w, radius)
-        raise PairError(_no_room_to_match(name, missing, highest, fewest, None if at else line.point(sum(place) / 2),
-                                          lay, sized))
+        size = max(nearest)
+        raise PairError(_no_room_to_match(
+            name, missing, size, highest(size), fewest(size, LOOP_TOPS[-1]),
+            None if at else line.point(sum(place) / 2), lay, lambda gain: sized(size, gain, LOOP_TOPS[-1])))
 
     # Every loop is a whole number of units high; the last one makes up for the rounding
     straight, start, _ = laid[-1]
     w = line.width(straight)
     rest = missing - (_length(line.with_loops(laid[:-1])) - line.length)
-    guess, unit = _loop_adding(rest, w, radius).height, 1 / math.hypot(*DIRS[straight["d"]])
-    pieces = min((line.with_loops(laid[:-1] + [(straight, start, _Loop(guess + i * unit, w, radius))])
+    guess, unit = _loop_adding(rest, w, radius, top).height, 1 / math.hypot(*DIRS[straight["d"]])
+    pieces = min((line.with_loops(laid[:-1] + [(straight, start, _Loop(guess + i * unit, w, radius, top))])
                   for i in range(-3, 4)), key=lambda made: abs(_length(made) - lengths[other]))
     plan[f"{name}_pieces"] = pieces
 
@@ -848,12 +888,17 @@ def _match_lengths(plan: dict, runs: List[tuple], p_left: bool, width: int, pitc
                    "length_before": round(lengths[name]), "added": round(_length(pieces) - lengths[name]),
                    "mismatch_at": line.point(sum(place) / 2),
                    "distance": round(max(high - place[1], place[0] - low, 0)),
-                   "short_sides": any(loop.height < usual(line.width(straight)) - 1 for straight, _, loop in laid)})
+                   "gap": round(max(loop.height + line.size(straight)[1] for straight, _, loop in laid)),
+                   "gaps": max(1 + loop.height / line.size(straight)[1] for straight, _, loop in laid),
+                   "top": round(min(loop.top for _, _, loop in laid)), "tops": top,
+                   "short_sides": any(loop.height * math.sqrt(2) < line.width(straight) - 200
+                                      for straight, _, loop in laid)})
     if sizes:
         tuning["width"] = max(line.width(straight) for straight, _, _ in laid)
 
 
-def _no_room_to_match(name: str, missing: float, height: float, fewest: int, where: Optional[Point], lay, sized) -> str:
+def _no_room_to_match(name: str, missing: float, size: Tuple[int, int], height: float, fewest: int,
+                      where: Optional[Point], lay, sized) -> str:
     """Why the loops do not fit, and the height that would. where is None
     when tune_at chose the place."""
     def mil(v):
@@ -863,17 +908,22 @@ def _no_room_to_match(name: str, missing: float, height: float, fewest: int, whe
     fits = min(len(lay(None, fewest)), fewest - 1)
     room = f"has room for {fits} loop{'s' if fits > 1 else ''}" if fits else "has no room for a loop"
     place = ("the straight part nearest to tune_at" if where is None else
-             f"the pair's straight part within 15 mm of {mil(where[0])}, {mil(where[1])} mil, where the lengths part,")
+             f"the pair, whose lengths part at {mil(where[0])}, {mil(where[1])} mil,")
     message = (f"not enough room to match the lengths: line {name.upper()} is {mil(round(missing))} mil shorter, and "
                f"{place} {room} {mil(height)} mil high. "
                f"{mil(round(missing - fits * loop.gain))} mil would still be missing. ")
     for count in range(fits, 0, -1):
         higher = sized(missing / count)
-        if len(lay(missing / count, count)) == count:
+        if len(lay(missing / count, count, high_too=True)) == count:
             # Rounded up to 0.1 mil
-            return message + f"A tune_height of {math.ceil(higher.height / 1000) / 10:g} mil would fit"
-    return message + ("No other tune_height fits either: give the pair a longer straight part there"
-                      + (", or choose another place with tune_at" if where else " or move tune_at"))
+            message += f"A tune_height of {math.ceil(higher.height / 1000) / 10:g} mil would fit"
+            gaps = 1 + higher.height / size[1]
+            if gaps > LOOP_WIDEST_GAP + 0.05:
+                message += (f", but in the loops the lines would be {gaps:.1f} times their gap apart, which should be at "
+                            f"most {LOOP_WIDEST_GAP}: a longer straight part is better")
+            return message
+    return message + ("No other tune_height fits either: give the pair a longer straight part"
+                      + ("" if where else " there or move tune_at"))
 
 
 def piece_records(pieces: List[dict], layer: str, net: str) -> List[str]:
@@ -904,10 +954,12 @@ def plan_pair(start: dict, waypoints: List[Point], end: Optional[dict], width: i
     right angle; with radius every corner is an arc instead, of that radius
     on the centre line. match, {"tolerance", "height", "at"}, each of them
     optional, lengthens the shorter line with loops unless the lengths differ
-    by no more than the tolerance: loops next to where the lengths part, or on
-    the straight nearest to the point at. With height the fewest loops up to
-    that high; without, the lowest ones whose sides are 1.5 widths long, or
-    where those do not fit fewer ones up to twice as high. changes, {"at",
+    by no more than the tolerance: loops as near as there is room to where the
+    lengths part, or on the straight nearest to the point at. With height the fewest loops up to
+    that high; without, ones that keep the lines within twice their gap in the
+    loops, or where those do not fit fewer ones up to 3 times, and then ones
+    with a top of less than 3 widths; where they have
+    to go further than LOOP_REACH as few and as short as that allows. changes, {"at",
     "width", "gap", "length"} each and in order along the pair, are tapers of
     that length to another width and gap: at is the middle, moved onto the
     centre line. width and gap are those up to the first one.
@@ -922,8 +974,9 @@ def plan_pair(start: dict, waypoints: List[Point], end: Optional[dict], width: i
     "tuning": {"loops", "line": the shorter one, "difference_before": P less
     N}, and with loops {"height", "from", "to" (where the first loop starts
     and the last one ends), "length_before", "added", "mismatch_at",
-    "distance" (from there along the line to the far end of the loops),
-    "short_sides" (a side is under 1.5 widths long)}; without, {"reason":
+    "distance" (from there along the line to the far end of the loops), "gap"
+    (between the lines in the loops), "gaps" (how many times the usual one),
+    "short_sides" (a side is under one width long)}; without, {"reason":
     "equal", "tolerance" or "small"} and for the last {"least": what the
     smallest loop adds, "least_height"}. With changes also "width_changes":
     for each {"from", "to" (the ends of the taper on the centre line),

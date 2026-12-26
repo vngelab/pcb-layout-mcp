@@ -6820,8 +6820,9 @@ def _pair_tolerance(records: list) -> tuple:
     return 0, "0: no matched lengths rule applies to these nets"
 
 
-def _pair_tuning(tuning: dict, length, tolerance: int, source: str, width: int) -> dict:
-    """plan_pair's account of the matched lengths for the reply."""
+def _pair_tuning(tuning: dict, length, tolerance: int, source: str, width: int, chosen: bool = False) -> dict:
+    """plan_pair's account of the matched lengths for the reply; chosen: with
+    tune_at."""
     reply = {"loops": tuning["loops"], "line": tuning["line"], "tolerance": length(tolerance),
              "tolerance_from": source, "difference_before": length(tuning["difference_before"])}
     if tuning["loops"]:
@@ -6829,10 +6830,27 @@ def _pair_tuning(tuning: dict, length, tolerance: int, source: str, width: int) 
             reply[key] = length(tuning[key])
         for key in ("from", "to", "mismatch_at"):
             reply[key] = [length(v) for v in tuning[key]]
+        reply["gap_in_loops"] = length(tuning["gap"])
+        reply["top"] = length(tuning["top"])
+        notes = []
+        if tuning["gaps"] >= diff_pair.LOOP_GAP + 0.05:
+            notes.append(f"In the loops the lines are {tuning['gaps']:.1f} times their gap apart. Up to {diff_pair.LOOP_GAP} "
+                         f"times is best and {diff_pair.LOOP_WIDEST_GAP} the most: a longer straight part next to "
+                         "mismatch_at, or a lower tune_height, can give lower loops.")
+        if tuning["tops"] < diff_pair.LOOP_TOPS[0]:
+            notes.append(f"The tops of the loops and the line between them are {tuning['tops']:g} track widths long, as there "
+                         f"is no room near {'tune_at' if chosen else 'mismatch_at'} for {diff_pair.LOOP_TOPS[0]}: a longer "
+                         "straight part there allows that.")
         if tuning["short_sides"]:
-            usual = length(diff_pair.LOOP_SIDE * width / math.sqrt(2))
-            reply["note"] = (f"The sides of the loops are shorter than 1.5 track widths, which takes a height of {usual}. "
-                             "A larger tune_height gives fewer, higher loops.")
+            notes.append("The sides of the loops are shorter than the track is wide, which takes a height of "
+                         f"{length(width / math.sqrt(2))}. A larger tune_height gives fewer, higher loops.")
+        if tuning["distance"] > diff_pair.LOOP_REACH:
+            notes.append("The loops reach more than 15 mm from where the lengths part (mismatch_at), and up to there the "
+                         "signals of the pair are out of step. Nearer is better: " +
+                         ("without tune_at they are as near as there is room." if chosen else
+                          "it takes a longer straight part next to that place."))
+        if notes:
+            reply["note"] = " ".join(notes)
         return reply
     reply["note"] = {
         "equal": "Both lines are the same length to 0.1 mil: no loops added.",
@@ -7029,25 +7047,33 @@ async def route_diff_pair(ctx: Context, start: list, waypoints: list = None, end
             of match_lengths get arcs up to this radius too.
         match_lengths (bool): Lengthen the shorter line until both are equal
             to 0.1 mil. Default False. The loops lie within 15 mm of line
-            from where the lengths part; when there is no room for them the
-            pair is not routed, and the error says how much length is missing
-            and which tune_height would fit.
+            from where the lengths part, or where there is no room for them,
+            as near to it as there is, with a note; they are then as few,
+            as high and as short as the limits under tune_height allow, to
+            end nearer.
+            When they fit nowhere on the pair it is not routed, and the error
+            says how much length is missing and which tune_height would fit.
         tolerance (float): No loops are added when the lengths differ by no
             more than this, in unit. 0 (default) takes the tolerance of the
             board's matched lengths rule for these nets when it compares the
             two lines of a pair, and otherwise always matches.
         tune_height (float): The greatest height of a loop, in unit. As few
             loops as possible are used, all of the same height, which may be
-            up to 1% over this when that saves a loop. 0 (default) uses the
-            lowest loops whose 45 degree sides are at least 1.5 track widths
-            long (a height of 1.06 widths or a little more), and where there
-            is no room for them fewer ones, up to twice as high. Low loops
-            disturb the impedance less, high ones take less length. A
-            difference smaller than one such loop adds is left as it is; a
-            lower tune_height, with shorter sides, matches that too.
+            up to 1% over this when that saves a loop. 0 (default) uses low
+            loops: where they are, the two lines are no more than twice their
+            gap apart, and where there is no room for that many, fewer ones
+            up to 3 times: in a loop the lines are coupled less, and the
+            higher it is, the more the impedance changes. The top of a loop
+            and the line to the next one are 3 track widths long, and where
+            even 3 times the gap leaves no room for that, down to 2 widths.
+            Each of these gets a note. A greater tune_height goes past the
+            limits, with a note too. A difference smaller than the smallest loop adds, one with
+            sides as long as the track is wide, is left as it is; a lower
+            tune_height matches that too.
         tune_at (list): A point [x, y] where the loops should be: they go on
             the straight part nearest to it, as near to it as possible,
-            however far that is from where the lengths part.
+            however far that is from where the lengths part (more than 15 mm
+            gives a note).
         width_changes (list): Places where the pair goes on with another
             width, in order from the start pads, each {"at": [x, y], "width",
             "gap", "length"} in unit. at is the middle of the taper; it is
@@ -7085,8 +7111,12 @@ async def route_diff_pair(ctx: Context, start: list, waypoints: list = None, end
              came from, difference_before; and with loops their height, from
              and to (points where the first starts and the last ends), added,
              length_before, mismatch_at (where the lengths part) and distance
-             (along the line, from there to the far end of the loops), and a
-             note when their sides are shorter than 1.5 widths. With
+             (along the line, from there to the far end of the loops),
+             gap_in_loops (between the two lines there), top (the length of
+             a loop's top and of the line to the next one), and a note when
+             the gap is over twice the usual one, when the top is under 3
+             widths, when their sides are shorter than one
+             width or when they are more than 15 mm away. With
              width_changes the tracks are {width, start, end}, as place_copper
              takes them, and width_changes lists each taper: from, to and
              length; width and gap, each [before, after]; border_distance
@@ -7253,7 +7283,8 @@ async def route_diff_pair(ctx: Context, start: list, waypoints: list = None, end
     if end:
         reply["end_converge"] = length(plan["end_converge"])
     if match_lengths:
-        reply["tuning"] = _pair_tuning(plan["tuning"], length, allowed, source, plan["tuning"].get("width", w))
+        reply["tuning"] = _pair_tuning(plan["tuning"], length, allowed, source, plan["tuning"].get("width", w),
+                                       loops_at is not None)
     if changes:
         reply["width_changes"] = _pair_changes(plan, *stacks, widths_from, length)
     if dry_run:
