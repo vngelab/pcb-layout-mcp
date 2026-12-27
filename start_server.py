@@ -212,12 +212,18 @@ def _build_venv():
                 "Something is holding it open." % VENV_DIR
             )
     subprocess.check_call([sys.executable, "-m", "venv", str(VENV_DIR)])
-    pip = [str(VENV_DIR / "Scripts" / "pip.exe"), "install", "--quiet"]
+    # --no-compile: compiling every module takes longer than installing them,
+    # and the first launch has to fit in the client's startup timeout. Python
+    # compiles the modules it uses at their first import.
+    pip = [str(VENV_DIR / "Scripts" / "pip.exe"), "install", "--quiet",
+           "--disable-pip-version-check", "--no-compile"]
     installed = False
     if _locked_text():
         # Hashes in the file put pip in hash-checking mode for every package.
+        # Wheels only: without one for this Python, pip would first try to
+        # compile the package, which takes long and then fails.
         try:
-            subprocess.check_call(pip + ["-r", str(LOCKED_REQUIREMENTS)])
+            subprocess.check_call(pip + ["--only-binary", ":all:", "-r", str(LOCKED_REQUIREMENTS)])
             installed = True
         except subprocess.CalledProcessError as exc:
             print("locked install failed (%s); falling back to %s" % (exc, REQUIREMENTS))

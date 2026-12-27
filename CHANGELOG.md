@@ -5,6 +5,7 @@
 Based on upstream altium-mcp v0.8.1.
 
 - The project is renamed to pcb-layout-mcp, and version numbering starts at 0.1.0.
+- The first start is faster. On Python 3.14 it could run past the startup timeout of Claude Desktop.
 - `route_diff_pair` is new. It routes both lines of a differential pair along one centre line: the pair is at its gap by the edge of the pads where the pads leave room for it, and stays at that gap through the corners. Width and gap come from the differential pair rule for those nets and that layer.
 - `route_diff_pair` takes `corner_radius` to turn the pair in arcs instead of 45 degree corners.
 - `route_path` takes `corner_radius` to turn a track in arcs instead of sharp corners.
