@@ -13,6 +13,7 @@ wheels/
 *.json
 *.png
 *.dxt
+*.mcpb
 
 # Virtual environments
 .venv

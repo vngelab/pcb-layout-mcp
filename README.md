@@ -44,11 +44,23 @@ Demos and walkthroughs of individual tools are on the [altium-mcp YouTube channe
 
 ## Installing the MCP Server
 
-There is no release or ready-made `.dxt` file yet, so the server runs from a clone of this repository.
-
 You need:
 - Windows with Altium Designer installed. If Altium is not running, the server starts it when a tool needs it.
-- Python 3.10 to 3.14, available as `python` on PATH. Python 3.15 is untested (see [Bootstrap Venv](#bootstrap-venv-recommended)).
+- Python 3.10 to 3.14, available as `python` on PATH. Python 3.15 is untested (see [Bootstrap Venv](#bootstrap-venv)).
+
+If you already use altium-mcp, remove or disable it first. Both servers send their commands to Altium through the same folder, so only one of them can be connected.
+
+### Claude Desktop
+
+1. Download `pcb-layout-mcp-<version>.mcpb` from the [latest release](https://github.com/vngelab/pcb-layout-mcp/releases/latest).
+2. In Claude Desktop open `Settings > Desktop app`, click `Manage` next to Extensions, then `Advanced settings`. In older versions this is `Settings > Extensions > Advanced settings`.
+3. Click `Install Extension...` and select the downloaded file.
+
+The first start downloads the Python dependencies, so it takes longer than the later ones. If Claude Desktop reports that the server did not start, wait a minute and turn the extension off and on again.
+
+To update, download the new file and install it the same way.
+
+### Other MCP clients, or running from a clone
 
 1. Clone the repository:
    ```powershell
@@ -68,13 +80,11 @@ You need:
 In Claude Code, step 3 is `claude mcp add --transport stdio altium -- python C:/path/to/pcb-layout-mcp/start_server.py`.
 This adds the server to the current project only. Put `--scope user` before `altium` to have it in all your projects.
 
-For Claude Desktop, build your own `.dxt` as described in [Creating a new .dxt](#creating-a-new-dxt-for-developers), then select it in `File > Settings > Extensions > Advanced > Install Extension...`.
+## Building the extension package (for developers)
 
-## Creating a new .dxt (For Developers)
+### Bootstrap Venv
 
-### Bootstrap Venv (Recommended)
-
-This approach ships a small bootstrap script (`start_server.py`) that creates a virtual environment and pip-installs dependencies on the user's machine at first launch. The .dxt is small (about 300 KB) and works on Python 3.10 to 3.14.
+This approach ships a small bootstrap script (`start_server.py`) that creates a virtual environment and pip-installs dependencies on the user's machine at first launch. The package is small (about 550 KB) and works on Python 3.10 to 3.14.
 
 **Python versions:** 3.10 to 3.13 install the hash-locked `requirements.txt`. 3.14 has no wheel for the locked pillow, so it installs the fallback list in `start_server.py` instead. With `mcp` 1.30 that list no longer caps pydantic, so it also resolves on 3.15, but 3.15 has not been tested.
 
@@ -86,7 +96,7 @@ The older approach of bundling pre-compiled packages in `server/lib/` is no long
 2. If it isn't ready, it starts a **detached** builder process (`start_server.py --build`) that creates the venv and pip-installs the dependencies, then waits for it. It installs the hash-locked `requirements.txt` when the package contains it, and falls back to the short `REQUIREMENTS` list in `start_server.py` when the file is missing or the locked wheels don't fit the interpreter. Claude Desktop kills a server that has not answered within about 60 seconds, and restarts servers freely; a build that ran inside the launcher died with it. The detached builder finishes regardless, so a restarted launcher finds the venv ready or a build still in progress.
 3. A lock file (holding the builder's PID) makes sure only one build runs at a time; other launchers wait for it. A lock whose owner has exited is taken over immediately.
 4. It then launches `server/main.py` using the venv's Python
-5. First launch takes ~20-30 seconds; subsequent launches are instant
+5. The first launch takes about 35 seconds on a fast connection, later launches one or two seconds
 
 The venv, `config.json`, `build.log` and the server log `altium_mcp.log` live in `%USERPROFILE%\.altium-mcp`, not in the extension folder, because Claude Desktop replaces the extension folder on every update. The slow build therefore happens once per machine (and again only when the requirements or Python version change), and a hand-picked Altium path survives updates. AppData is deliberately avoided: Claude Desktop is an MSIX package, and writes its child processes make under AppData are redirected into `...\Packages\Claude_...\LocalCache`, so a venv built from a terminal and one built by the server would end up in different places. Set the `ALTIUM_MCP_HOME` environment variable to use a different folder. A `config.json` left beside `server/main.py` by an older version is migrated automatically on first start. The server log rotates at 1 MB (three backups) and records INFO and above; set `ALTIUM_MCP_LOG_LEVEL=DEBUG` to include every MCP protocol message.
 
@@ -94,19 +104,14 @@ On a slow network the first build can exceed the client's 60-second startup time
 
 **Build steps:**
 
-1. Make sure `start_server.py` exists at the repo root
-2. Make sure `server/main.py` does NOT have the old `site.addsitedir` hack at the top
-3. Update `manifest.json`: set `entry_point` to `start_server.py`, remove any `env`/`PYTHONPATH` fields, and use `manifest_version: "0.3"`
-4. Package the DXT — either use `dxt pack` or manually zip and rename:
-```powershell
-Compress-Archive -Path manifest.json, start_server.py, pyproject.toml, requirements.txt, server -DestinationPath altium-mcp.zip
-Rename-Item altium-mcp.zip altium-mcp.dxt
-```
-   Build from a clean checkout. Release packages leave out `server/tests/`, `__pycache__` folders, `*.pyc` and log files.
+1. Set the version in `manifest.json` and `pyproject.toml`, and commit.
+2. Run the build script from the root of the repository:
+   ```powershell
+   python dev/build_package.py
+   ```
+   It writes `dist/pcb-layout-mcp-<version>.mcpb` and prints its SHA-256.
 
-**Do NOT include `server/lib/` or `server/.venv/` in the .dxt.** The whole point is that these are created on the user's machine.
-
-**`start_server.py`:** use the file at the repo root as is. It is no longer reproduced here, so the two cannot drift apart.
+The script packs only files tracked by git, without `server/tests/`, and stops if one of them has uncommitted changes. `mcpb pack` would also take files that git does not track, such as your own notes and settings.
 
 **`manifest.json` server section:**
 ```json
@@ -122,9 +127,9 @@ Rename-Item altium-mcp.zip altium-mcp.dxt
 
 ### Pitfalls
 
-These are hard-won lessons from debugging DXT builds. Violating any of these will produce errors that are difficult to diagnose.
+These are hard-won lessons from debugging extension builds. Violating any of these will produce errors that are difficult to diagnose.
 
-1. **Do NOT use `os.execv()` in `start_server.py`.** Claude Desktop installs the DXT to a path containing spaces (`Claude Extensions`). On Windows, `os.execv` splits the path at the space and fails. Use `sys.exit(subprocess.call([...]))` instead.
+1. **Do NOT use `os.execv()` in `start_server.py`.** Claude Desktop installs the extension to a path containing spaces (`Claude Extensions`). On Windows, `os.execv` splits the path at the space and fails. Use `sys.exit(subprocess.call([...]))` instead.
 
 2. **Pin `mcp` to an exact version (now `==1.30.0`) and upgrade it deliberately.** An open range pulls in whatever is newest, and FastMCP has changed under the server before: 1.x dropped the `description` kwarg of `FastMCP.__init__()`, and in later 1.x releases a tool declared `-> str` sends its result a second time as `structuredContent` unless it is registered with `structured_output=False` (what `_tool()` in `main.py` does). mcp 2.x is not supported.
 
@@ -132,22 +137,12 @@ These are hard-won lessons from debugging DXT builds. Violating any of these wil
 
 4. **After removing the `site.addsitedir` hack from `main.py`, fix the `pathlib.Path` reference.** The hack included `import pathlib` at the top of the file. The logging setup later uses `pathlib.Path(...)` which will throw `NameError` once that import is gone. Change it to `Path(...)` — the `from pathlib import Path` import already exists in the file, just make sure it comes before the logging setup.
 
-5. **Do NOT bundle `server/lib/` in the DXT.** That was the old approach and defeats the purpose of the venv bootstrap.
+5. **Do NOT bundle `server/lib/` or `server/.venv/` in the package.** They are created on the user's machine by the venv bootstrap.
 
-### Legacy: Bundled server/lib (Not Recommended)
-
-This approach bundles all dependencies in `server/lib/` and sets `PYTHONPATH` to point to it. It produces a much larger .dxt (~17 MB) and **only works if the user's Python version matches the version used to compile the bundled packages**.
-
-1. Populate packages: `python -m pip install --no-cache-dir --target server/lib -r requirements.txt`
-2. Set the manifest `entry_point` to `server/main.py` and add `"env": {"PYTHONPATH": "${__dirname}/server/lib"}` to `mcp_config`
-3. Package: `npm install -g @anthropic-ai/dxt && dxt pack`
-
-### DXT Resources
-- [Desktop Extensions](https://www.anthropic.com/engineering/desktop-extensions)
-- [Desktop Extensions Github](https://github.com/anthropics/dxt)
-- [Getting Started with DXT](https://support.anthropic.com/en/articles/10949351-getting-started-with-local-mcp-servers-on-claude-desktop)
-- [Python DXT Example Code](https://github.com/anthropics/dxt/tree/main/examples/file-manager-python)
-- [DXT Manifest](https://github.com/anthropics/dxt/blob/main/MANIFEST.md)
+### Resources
+- [MCP Bundles (.mcpb)](https://github.com/modelcontextprotocol/mcpb), formerly Desktop Extensions (.dxt)
+- [Manifest](https://github.com/modelcontextprotocol/mcpb/blob/main/MANIFEST.md)
+- [Local MCP servers in Claude Desktop](https://support.claude.com/en/articles/10949351-getting-started-with-local-mcp-servers-on-claude-desktop)
 
 
 ## Configuration

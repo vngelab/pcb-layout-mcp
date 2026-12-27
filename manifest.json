@@ -6,6 +6,13 @@
   "author": {
     "name": "vngelab"
   },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/vngelab/pcb-layout-mcp"
+  },
+  "documentation": "https://github.com/vngelab/pcb-layout-mcp#readme",
+  "support": "https://github.com/vngelab/pcb-layout-mcp/issues",
+  "license": "MIT",
   "server": {
     "type": "python",
     "entry_point": "start_server.py",
